@@ -1,0 +1,20 @@
+name: Foundation qualification
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  gateway-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Node version
+        run: node --version
+      - name: Source provenance
+        run: node scripts/verify-provenance.mjs
+      - name: Existing gateway pilot regression tests
+        run: node --test packages/gateway-core/tests/*.test.mjs

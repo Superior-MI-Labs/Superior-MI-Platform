@@ -1,0 +1,14 @@
+{
+  "source": "Superior-MI-Labs/OpenAI-Plugin",
+  "commit": "9b44e8a58cf480984a8dfcef02037a13d0517518",
+  "blobs": {
+    "src/connection-tickets.mjs": "e3fa046e332da8ffa853cacc9c776bf7d1c644e5",
+    "tests/admission.test.mjs": "999b33158134ecaae9e6763b372d4117d35bcd3f",
+    "src/bridge-session.mjs": "fbd01e49e713a9956d52b132601260aee0f13825",
+    "src/gateway-pilot.mjs": "649b2823f0d81f007b4742dd4b23a5ac9e88bb99",
+    "src/admission.mjs": "627edc983f18bc7235d23e54f077b0c0da2bfbe9",
+    "tests/gateway-pilot.test.mjs": "29879e269f7ee08dc8a563e321794ab6ff4ff63f",
+    "tests/connection-tickets.test.mjs": "26e13983123373debd237659fbbf1ab5bdbb8183",
+    "tests/bridge-session.test.mjs": "ce123ec474539a8dc0154d714b694d7f6c5aa5e2"
+  }
+}
