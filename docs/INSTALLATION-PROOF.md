@@ -13,3 +13,7 @@ The gateway issues exact compact JWS signing input (ES256, P-256 public-only JWK
 - Real cross-client account and consent qualification is still blocked on operator participation. Existing Extension #42 account session lifecycle is independently owned; do not modify it or introduce another browser authentication flow. Next design a minimal browser signer against the exact server contract and independently qualify it in a non-network fixture before integration.
 
 No new WorkOS settings, hosted endpoints, persistent schema, runtime grants or infrastructure are authorized by this extraction.
+
+## Cross-repository candidate qualification
+
+Browser-Extension [PR #39](https://github.com/Superior-MI-Labs/Browser-Extension/pull/39) already implements the offline signer. Do not create a second signer. The Platform interoperability experiment pins exact candidate commit `3a7a1da60c51a6e394dee38990155e18a303f476` and SDK blob `393b42a57aea1e581b3e95689126c409829778a7`; CI checks out and imports the real module under Node WebCrypto against the actual Platform JOSE verifier. The test covers both purposes, key and audience substitution, tampering, replay, single use, expiry, revocation and close. This is not installed-browser, storage, worker lifecycle, account binding or enrollment evidence. #39 must be reconciled with current extension main and #42 by its owning development track. The test is outside the published package and does not change runtime code.
