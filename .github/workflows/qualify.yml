@@ -20,5 +20,7 @@ jobs:
         run: node --test packages/gateway-core/tests/*.test.mjs
       - name: Staging qualification observer tests
         run: node --test packages/identity/tests/*.test.mjs
+      - name: Delegation design fixture (not runtime)
+        run: node --test experiments/delegation/*.test.mjs
       - name: Verify packaged consumer boundary
         run: node scripts/verify-package.mjs
