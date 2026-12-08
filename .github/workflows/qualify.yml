@@ -18,3 +18,5 @@ jobs:
         run: node scripts/verify-provenance.mjs
       - name: Existing gateway pilot regression tests
         run: node --test packages/gateway-core/tests/*.test.mjs
+      - name: Verify packaged consumer boundary
+        run: node scripts/verify-package.mjs
