@@ -10,7 +10,7 @@ const dir=mkdtempSync(join(tmpdir(),"smi-package-"));
 const npm=(args,cwd)=>execFileSync("npm",args,{cwd,encoding:"utf8",stdio:["ignore","pipe","pipe"],timeout:60000});
 try{
  const [pack]=JSON.parse(npm(["pack","--ignore-scripts","--json","--pack-destination",dir],root));
- assert.deepEqual(pack.files.map(f=>f.path).sort(),["README.md","package.json",...["admission","bridge-session","connection-tickets","gateway-pilot"].map(n=>"packages/gateway-core/src/"+n+".mjs")].sort());
+ assert.deepEqual(pack.files.map(f=>f.path).sort(),["README.md","package.json","packages/identity/src/qualification.mjs",...["admission","bridge-session","connection-tickets","gateway-pilot"].map(n=>"packages/gateway-core/src/"+n+".mjs")].sort());
  writeFileSync(join(dir,"package.json"),JSON.stringify({name:"consumer-fixture",private:true,type:"module"}));
  npm(["install","--offline","--ignore-scripts","--no-audit","--no-fund",join(dir,pack.filename)],dir);
  execFileSync(process.execPath,["--input-type=module","-e",`
@@ -19,7 +19,8 @@ try{
  import {createEchoSession} from "@superior-mi/platform/gateway/bridge-session";
  import {createConnectionTickets} from "@superior-mi/platform/gateway/connection-tickets";
  import {createGatewayPilot} from "@superior-mi/platform/gateway/gateway-pilot";
- for(const f of [createAdmission,createEchoSession,createConnectionTickets,createGatewayPilot])assert.equal(typeof f,"function");
+ import {createQualificationObserver} from "@superior-mi/platform/identity/qualification";
+ for(const f of [createQualificationObserver,createAdmission,createEchoSession,createConnectionTickets,createGatewayPilot])assert.equal(typeof f,"function");
  const g=createGatewayPilot();assert.equal(g.activeCount(),0);g.shutdown();
  await assert.rejects(import("@superior-mi/platform/packages/gateway-core/src/gateway-pilot.mjs"),{code:"ERR_PACKAGE_PATH_NOT_EXPORTED"});
  `],{cwd:dir,stdio:"inherit",timeout:10000});
