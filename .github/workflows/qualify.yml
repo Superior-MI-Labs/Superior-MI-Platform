@@ -28,3 +28,14 @@ jobs:
         run: node --test experiments/delegation/*.test.mjs
       - name: Verify packaged consumer boundary
         run: node scripts/verify-package.mjs
+      - name: Check out reviewed extension signer candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Superior-MI-Labs/Browser-Extension
+          ref: 3a7a1da60c51a6e394dee38990155e18a303f476
+          path: upstream-extension
+          persist-credentials: false
+      - name: Actual cross-repository installation proof interoperability
+        run: node --test experiments/installation-proof/*.test.mjs
+        env:
+          SMI_EXTENSION_ROOT: ${{ github.workspace }}/upstream-extension
