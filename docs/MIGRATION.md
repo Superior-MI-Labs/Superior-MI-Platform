@@ -23,3 +23,7 @@ Plugin public MCP and Hub staging login have live qualification records. Extensi
 
 ## Extraction evidence
 `packages/gateway-core/src` and matching tests are byte-for-byte migration candidates from the plugin pin above. All four modules use only Node built-ins. Existing plugin remains canonical runtime; this candidate is not consumed yet. Do not evolve divergent copies. Source pin and per-file blob IDs are recorded in provenance.json. Test failures block promotion. Original and candidate parity must be checked on exact revision; a passing suite does not prove network transport, durable enrollment, proof verification, distributed atomicity, OAuth or real devices.
+
+## Installation proof extraction candidate (P3a)
+
+Gateway-core migration is complete in OpenAI-Plugin #28. This second extraction relocates the existing installation-possession proof primitive and original tests verbatim from Plugin e3dcf3d68de4dcb9276f622df8f5cf424ad17b0c. The existing JOSE dependency is retained at its exact reviewed version; do not replace standard JWS verification with custom cryptography merely to avoid a dependency. Hub remains on its previous package pin until it needs a later version. Current plugin copy is canonical until its dependency pin and source/test deletion qualify together. This does not implement browser key persistence, enrollment, a proof endpoint, durable challenge consumption, or a local grant. See [installation proof boundary](INSTALLATION-PROOF.md).

@@ -1,0 +1,8 @@
+{
+  "source": "Superior-MI-Labs/OpenAI-Plugin",
+  "commit": "e3dcf3d68de4dcb9276f622df8f5cf424ad17b0c",
+  "blobs": {
+    "src/installation-proof.mjs": "b25fff7518250c151ce05fcd855c5e18d9182eac",
+    "tests/installation-proof.test.mjs": "1fc98237c49d4c3cacb5eda87ebea6f6a4571e14"
+  }
+}
