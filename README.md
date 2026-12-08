@@ -18,3 +18,5 @@ GitHub Pages, if enabled later, will be public documentation only. Never serve a
 ## Package consumption (migration candidate)
 
 The root private package `@superior-mi/platform` exposes only four gateway subpaths. No registry publication, install hooks, service startup, or new deployment is required. Consumers pin a full reviewed Git commit via HTTPS; never use a floating branch or tag. `npm pack` distributes only runtime source, README and package metadata. Original regression suites stay with their owning package; consumers retain cross-product integration tests. Do not treat an import as an authentication or device grant. Run `node scripts/verify-package.mjs` to test the installed tarball boundary.
+
+- [Delegated authorization candidate](docs/DELEGATED-AUTHORIZATION.md): executable fixture and storage requirements; no new production authority.

@@ -1,0 +1,20 @@
+import test from "node:test";import assert from "node:assert/strict";
+import {createFixtureLedger,evaluateFixture} from "./model.mjs";
+const now=100000;
+const binding={environment:"staging",account:"user_A",client:"client_A",audience:"https://api.example.test/mcp",consent:"consent_A",context:"personal",owner:"nexus",resource:"resource_A",operation:"read",installation:null};
+const authority={identity:true,consent:true,clientPolicy:true,accountActive:true,membership:true,ownerPermission:true,deviceProof:true,lease:true,localGrant:true};
+function setup(patch={}){
+ const ledger=createFixtureLedger(),b={...binding,...patch};ledger.create({id:"grant_A",binding:b,createdAt:now,expiresAt:now+1000},true);
+ const evaluate=(opts={})=>evaluateFixture({ledger,grantId:"grant_A",binding:b,now,tokenExpiresAt:now+500,authority,...opts});
+ return {ledger,b,evaluate};
+}
+test("exact grant is bounded by both token and grant expiry",()=>{const f=setup();assert.deepEqual(f.evaluate(),{allowed:true,grantId:"grant_A",version:1,expiresAt:now+500});assert.equal(f.evaluate({tokenExpiresAt:now+5000}).expiresAt,now+1000)});
+test("every binding dimension is independent and exact",()=>{const f=setup();for(const k of Object.keys(binding))assert.equal(f.evaluate({binding:{...binding,[k]:k==="context"?"org:other":"other"}}).allowed,false,k);for(const k of Object.keys(binding)){const b={...binding};delete b[k];assert.equal(f.evaluate({binding:b}).allowed,false,k)}});
+test("each external authority must explicitly allow",()=>{const f=setup();for(const k of ["identity","consent","clientPolicy","accountActive","membership","ownerPermission"])for(const v of [false,undefined,1])assert.equal(f.evaluate({authority:{...authority,[k]:v}}).allowed,false,k)});
+test("local operation additionally requires device, lease and local grant; no cloud fallback",()=>{const f=setup({installation:"install_A"});assert.equal(f.evaluate().allowed,true);for(const k of ["deviceProof","lease","localGrant"])assert.equal(f.evaluate({authority:{...authority,[k]:false}}).allowed,false,k);assert.equal(f.evaluate({binding:{...f.b,installation:null}}).allowed,false)});
+test("exact expiry boundaries and pre-creation deny",()=>{const f=setup();for(const n of [now-1,now+500,now+1000,NaN])assert.equal(f.evaluate({now:n}).allowed,false);assert.equal(f.evaluate({now:now+1000,tokenExpiresAt:now+2000}).allowed,false)});
+test("revocation between dispatch and next check denies even with prior receipt",()=>{const f=setup();const receipt=f.evaluate();assert.equal(receipt.allowed,true);const r=f.ledger.revoke("grant_A",receipt.version);assert.equal(r.version,2);assert.equal(f.evaluate({expectedVersion:receipt.version}).allowed,false);assert.equal(f.evaluate().allowed,false);assert.equal(f.ledger.revoke("grant_A",1),r)});
+test("stale version cannot revoke active state and cannot resurrect revoked ID",()=>{const f=setup();assert.throws(()=>f.ledger.revoke("grant_A",0),/conflict/);f.ledger.revoke("grant_A",1);assert.throws(()=>f.ledger.create({id:"grant_A",binding:f.b,createdAt:now,expiresAt:now+1000},true),/denied/);f.ledger.create({id:"grant_B",binding:f.b,createdAt:now,expiresAt:now+1000},true);assert.equal(f.evaluate({grantId:"grant_B"}).allowed,true)});
+test("new consent does not silently renew old delegation",()=>{const f=setup();assert.equal(f.evaluate({binding:{...f.b,consent:"consent_B"}}).allowed,false)});
+test("missing or unavailable authoritative state denies, no cached allow",()=>{const f=setup();assert.equal(f.evaluate({grantId:"missing"}).allowed,false);assert.equal(f.evaluate().allowed,true);f.ledger.setAvailable(false);assert.equal(f.evaluate().allowed,false);assert.throws(()=>f.ledger.revoke("grant_A",1),/unavailable/)});
+test("no implicit issuance, wildcard or invalid windows",()=>{const ledger=createFixtureLedger();const g={id:"grant_A",binding,createdAt:now,expiresAt:now+1};for(const a of [false,undefined,1])assert.throws(()=>ledger.create(g,a));for(const v of [{...g,binding:{...binding,resource:"*"}},{...g,expiresAt:now},{...g,expiresAt:Infinity}])assert.throws(()=>ledger.create(v,true));});
