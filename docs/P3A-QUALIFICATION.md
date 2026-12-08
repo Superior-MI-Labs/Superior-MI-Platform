@@ -26,3 +26,7 @@ The Hub uses the AuthKit SDK and supplementary session/subject/client binding; p
 ## Lifecycle requirements
 
 [WorkOS MCP](https://workos.com/docs/authkit/mcp) documents that Connect authorizations and refresh tokens are independent of AuthKit session expiry, and user/client-wide revocation is broader than a single device. Keep platform grants bounded and separately revocable. Use authoritative online consent checks for protected Connect operations; enforce app permissions and membership separately. Design durable grant storage after proving identity and revocation granularity; do not implement a duplicate OAuth server. No new production scopes, permissions or credentials in this procedure.
+
+## Temporary evidence observer contract
+
+Package export `@superior-mi/platform/identity/qualification` is a passive observer, called only after a successful independent verifier. A server-configured run label (`p3a-a-` or `p3a-b-` followed by 16 lowercase hex characters), absolute expiry in epoch milliseconds (13 digits, at most 30 minutes from observer creation), expected WorkOS user ID and explicitly pinned staging boundary activate it. It emits at most one match and one mismatch per process/channel/observer instance, no raw identity, no token and no response changes. Wrong/expired configuration is inert. Log sink failure is swallowed. Receipts are not proofs of client authenticity by themselves; correlate with independently verified service deployment and actual operator actions. Remove configuration and temporary instrumentation after qualification.
