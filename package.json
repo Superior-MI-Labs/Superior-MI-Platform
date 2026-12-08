@@ -1,6 +1,6 @@
 {
   "name": "@superior-mi/platform",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "type": "module",
   "engines": {
@@ -15,6 +15,10 @@
     "./gateway/bridge-session": "./packages/gateway-core/src/bridge-session.mjs",
     "./gateway/connection-tickets": "./packages/gateway-core/src/connection-tickets.mjs",
     "./gateway/gateway-pilot": "./packages/gateway-core/src/gateway-pilot.mjs",
-    "./identity/qualification": "./packages/identity/src/qualification.mjs"
+    "./identity/qualification": "./packages/identity/src/qualification.mjs",
+    "./identity/installation-proof": "./packages/identity/src/installation-proof.mjs"
+  },
+  "dependencies": {
+    "jose": "6.2.18"
   }
 }

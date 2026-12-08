@@ -11,4 +11,10 @@ for(const [path,sha] of Object.entries(p.blobs)){
  const actual=createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
  assert.equal(actual,sha,path);
 }
+const proof=JSON.parse(await readFile(new URL('packages/identity/proof-provenance.json',root),'utf8'));
+assert.deepEqual(Object.keys(proof.blobs).sort(),['src/installation-proof.mjs','tests/installation-proof.test.mjs']);
+for(const [path,sha] of Object.entries(proof.blobs)){
+ const bytes=await readFile(new URL('packages/identity/'+path,root));
+ assert.equal(createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex'),sha,path);
+}
 console.log('Exact source and regression-test blob parity verified.');
