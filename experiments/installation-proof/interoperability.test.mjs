@@ -68,3 +68,45 @@ test("mutated challenge after signing starts cannot change signed bytes or lifet
  const pending=f.key.prove(mutable,"enroll");mutable.signingInput="changed";mutable.expiresAt=epoch+99999999;
  assert.equal((await p.verify(await pending)).keyThumbprint,f.key.keyThumbprint);
 });
+
+import {createEnrollmentFixture} from "./enrollment-fixture.mjs";
+async function enrollment(t){
+ let at=epoch,ctx={environment:"staging",account:"A",client:"extension",resource,consent:"consent-A",generation:"install-A",approval:"approval-A",approved:true,active:true,expiresAt:epoch+60000};
+ const key=await createInstallationKey({resource,now:()=>at});t.after(()=>key.close());
+ const model=createEnrollmentFixture({current:()=>ctx,now:()=>at});
+ return {model,key,patch:p=>{ctx={...ctx,...p}},advance:n=>at+=n,begin:()=>model.begin(key.publicJwk)};
+}
+test("enrollment requires live approval and exact proof, not a grant",async t=>{
+ const f=await enrollment(t);f.patch({approved:false});await assert.rejects(f.begin(),/denied/i);
+ f.patch({approved:true});const p=await f.begin(),signed=await f.key.prove(p.challenge,"enroll"),r=await p.redeem(signed);
+ assert.equal(r.thumbprint,f.key.keyThumbprint);assert.equal(r.account,"A");assert.equal(r.version,1);
+ assert.equal(Object.hasOwn(r,"grant"),false);assert.equal(f.model.eligible(r.id,1,r.thumbprint),true);
+ await assert.rejects(p.redeem(signed),/denied/i);
+});
+test("account, environment, consent, generation and approval changes invalidate pending enrollment",async t=>{
+ for(const patch of [{account:"B"},{environment:"other"},{consent:"other"},{generation:"other"},{approval:"other"},{active:false},{approved:false}]){
+  const f=await enrollment(t),p=await f.begin(),signed=await f.key.prove(p.challenge,"enroll");f.patch(patch);await assert.rejects(p.redeem(signed),/denied/i);
+ }
+});
+test("approval change, cancellation or unavailable authority during signature verification prevents commit",async t=>{
+ for(const action of [(f,p)=>f.patch({approval:"changed"}),(f,p)=>p.cancel(),(f,p)=>f.model.setAvailable(false)]){
+  const f=await enrollment(t),p=await f.begin(),signed=await f.key.prove(p.challenge,"enroll"),pending=p.redeem(signed);action(f,p);await assert.rejects(pending,/denied/i);
+ }
+});
+test("two valid competing proofs cannot establish two records for the same key",async t=>{
+ const f=await enrollment(t),a=await f.begin(),b=await f.begin();
+ const sa=await f.key.prove(a.challenge,"enroll"),sb=await f.key.prove(b.challenge,"enroll");
+ const outcomes=await Promise.allSettled([a.redeem(sa),b.redeem(sb)]);assert.equal(outcomes.filter(x=>x.status==="fulfilled").length,1);
+});
+test("revocation is scoped, versioned and cannot reactivate or transfer a retired key",async t=>{
+ const f=await enrollment(t),p=await f.begin(),r=await p.redeem(await f.key.prove(p.challenge,"enroll"));
+ f.patch({account:"B"});assert.throws(()=>f.model.revoke(r.id,1),/denied/i);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);
+ f.patch({account:"A"});assert.throws(()=>f.model.revoke(r.id,0),/denied/i);
+ const revoked=f.model.revoke(r.id,1);assert.equal(revoked.version,2);assert.equal(f.model.revoke(r.id,1),revoked);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);
+ for(const account of ["A","B"]){f.patch({account});const q=await f.begin();await assert.rejects(q.redeem(await f.key.prove(q.challenge,"enroll")),/denied/i)}
+});
+test("credential expiry or storage unavailability denies enrollment and existing eligibility",async t=>{
+ const f=await enrollment(t),p=await f.begin(),r=await p.redeem(await f.key.prove(p.challenge,"enroll"));
+ const q=await f.begin(),signed=await f.key.prove(q.challenge,"enroll");f.advance(60000);await assert.rejects(q.redeem(signed),/denied/i);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);
+ f.patch({expiresAt:epoch+120000});f.model.setAvailable(false);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);await assert.rejects(f.begin(),/denied/i);
+});
