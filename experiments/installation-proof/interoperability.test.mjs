@@ -10,9 +10,9 @@ import {pathToFileURL} from "node:url";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 const root=process.env.SMI_EXTENSION_ROOT;
 assert.ok(root&&isAbsolute(root),"Set SMI_EXTENSION_ROOT to the exact reviewed checkout");
-assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"}).trim(),"3a7a1da60c51a6e394dee38990155e18a303f476");
+assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"}).trim(),"959d993e9ddf0fe833bd252c17f5595f5eef988c");
 const path=join(root,"website/sdk/installation-proof.js"),bytes=await readFile(path);
-assert.equal(createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex"),"393b42a57aea1e581b3e95689126c409829778a7");
+assert.equal(createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex"),"6034448e2428a888c268dbcdbacb19868c784f3c");
 const {createInstallationKey}=await import(pathToFileURL(path).href);
 const resource="https://gateway.example.test/companion",epoch=1700000000123;
 async function fixture(t){
@@ -61,4 +61,10 @@ test("concurrent presentations consume exactly one challenge and closing signer 
  const q=await f.issue(),pending=f.key.prove(q.challenge,"enroll");f.key.close();
  await assert.rejects(pending,/denied/);
  await assert.rejects(f.key.prove(q.challenge,"enroll"),/unavailable/);
+});
+
+test("mutated challenge after signing starts cannot change signed bytes or lifetime",async t=>{
+ const f=await fixture(t),p=await f.issue(),mutable={...p.challenge};
+ const pending=f.key.prove(mutable,"enroll");mutable.signingInput="changed";mutable.expiresAt=epoch+99999999;
+ assert.equal((await p.verify(await pending)).keyThumbprint,f.key.keyThumbprint);
 });
