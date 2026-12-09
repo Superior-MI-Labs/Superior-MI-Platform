@@ -10,7 +10,7 @@ import {pathToFileURL} from "node:url";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 const root=process.env.SMI_EXTENSION_ROOT;
 assert.ok(root&&isAbsolute(root),"Set SMI_EXTENSION_ROOT to the exact reviewed checkout");
-assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"}).trim(),"959d993e9ddf0fe833bd252c17f5595f5eef988c");
+assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"}).trim(),"b7dae9266d4ce9186c5c8221b57fc6cb3aea763e");
 const path=join(root,"website/sdk/installation-proof.js"),bytes=await readFile(path);
 assert.equal(createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex"),"6034448e2428a888c268dbcdbacb19868c784f3c");
 const {createInstallationKey}=await import(pathToFileURL(path).href);
@@ -109,4 +109,77 @@ test("credential expiry or storage unavailability denies enrollment and existing
  const f=await enrollment(t),p=await f.begin(),r=await p.redeem(await f.key.prove(p.challenge,"enroll"));
  const q=await f.begin(),signed=await f.key.prove(q.challenge,"enroll");f.advance(60000);await assert.rejects(q.redeem(signed),/denied/i);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);
  f.patch({expiresAt:epoch+120000});f.model.setAvailable(false);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);await assert.rejects(f.begin(),/denied/i);
+});
+
+import {createConnectionFixture} from "./connection-fixture.mjs";
+import {createFixtureLedger,evaluateFixture} from "../delegation/model.mjs";
+const companionPath=join(root,"website/sdk/companion-session.js"),companionBytes=await readFile(companionPath);
+assert.equal(createHash("sha1").update("blob "+companionBytes.length+"\0").update(companionBytes).digest("hex"),"3ee4c23dbd4ff8941761f0c5c326198ab85a4f8d");
+const {createEchoCompanion}=await import(pathToFileURL(companionPath).href);
+async function connectedFixture(t){
+ let at=epoch;
+ const now=()=>at,context="personal";
+ let b={environment:"staging",account:"A",client:"extension",resource,consent:"companion-consent",context,generation:"install-A",approval:"pairing-A",approved:true,active:true,expiresAt:epoch+60000};
+ let a={...b,client:"chatgpt",resource:"https://gateway.example.test/mcp",consent:"mcp-consent",approval:"caller-A"};
+ const key=await createInstallationKey({resource,now});t.after(()=>key.close());
+ const enrollment=createEnrollmentFixture({current:()=>b,now}),p=await enrollment.begin(key.publicJwk),record=await p.redeem(await key.prove(p.challenge,"enroll"));
+ const ledger=createFixtureLedger(),scope={environment:a.environment,account:a.account,client:a.client,audience:a.resource,consent:a.consent,context,owner:"extension",resource:"echo-peer",operation:"echo",installation:record.id};
+ ledger.create({id:"grant-echo",binding:scope,createdAt:epoch,expiresAt:epoch+60000},true);
+ let local=null,requests=0,hold=null,disconnects=0;
+ const authority=()=>({identity:a.active,consent:a.active,clientPolicy:true,accountActive:a.active,membership:true,ownerPermission:true,deviceProof:true,lease:true,localGrant:local?.status().state==="ready"});
+ const start=async(opts={})=>{
+  const f=await createConnectionFixture({enrollment,record,caller:()=>a,companion:()=>b,now,grantAllows:()=>evaluateFixture({ledger,grantId:"grant-echo",binding:{...scope,environment:a.environment,account:a.account,client:a.client,audience:a.resource,consent:a.consent,context:a.context},now:now(),tokenExpiresAt:a.expiresAt,authority:authority()}).allowed,...opts});
+  t.after(()=>f.close());return f;
+ };
+ function attach(f,ticket){
+  const client={port:{},registry:{approved:false,role:"client",connection:"local-generation",expiresAt:epoch+60000,endpoints:[{id:"echo-peer",capabilities:[{id:"echo"}]}]},request:async(_target,_cap,input,{signal})=>{
+   requests++;if(hold)await hold.promise;return {text:input.text};
+  },disconnect(){this.port=null}};
+  local=createEchoCompanion({client,send:frame=>f.receive(frame),disconnect(){},now});t.after(()=>local.close());
+  f.connect(ticket,{send:frame=>local.receive(frame),disconnect:()=>{disconnects++;local.close()}});
+  return {approve(){client.registry.approved=true;local.select("echo-peer")},client};
+ }
+ return {key,record,enrollment,start,attach,patchCaller:p=>{a={...a,...p}},patchCompanion:p=>{b={...b,...p}},advance:n=>at+=n,revoke:()=>enrollment.revoke(record.id,1),revokeGrant:()=>ledger.revoke("grant-echo",1),requests:()=>requests,disconnects:()=>disconnects,hold(){let resolve;hold={promise:new Promise(r=>{resolve=r})};return resolve}};
+}
+test("enrolled key proves separate connect purpose before ticket and actual companion readiness",async t=>{
+ const f=await connectedFixture(t),c=await f.start();
+ assert.equal(c.pendingCount(),0);assert.equal(c.activeCount(),0);
+ const signed=await f.key.prove(c.challenge,"connect"),ticket=await c.redeem(signed);
+ assert.equal(c.pendingCount(),1);await assert.rejects(c.redeem(signed),{code:"denied"});
+ const local=f.attach(c,ticket.ticket);
+ assert.equal(c.pendingCount(),0);assert.equal(c.activeCount(),1);
+ await assert.rejects(c.echo("hello"),{code:"unavailable"});assert.equal(f.requests(),0);
+ local.approve();assert.deepEqual(await c.echo("hello"),{text:"hello"});assert.equal(f.requests(),1);
+ assert.throws(()=>c.connect(ticket.ticket,{send(){},disconnect(){}}),{code:"denied"});
+});
+test("foreign account, environment or context cannot start a connection for an enrolled device",async t=>{
+ for(const patch of [{account:"B"},{environment:"other"},{context:"org:other"},{active:false}]){
+  const f=await connectedFixture(t);f.patchCaller(patch);await assert.rejects(f.start(),{code:"denied"});
+ }
+});
+test("consent or approval change during proof verification prevents ticket issuance",async t=>{
+ for(const change of [f=>f.patchCaller({consent:"new"}),f=>f.patchCompanion({approval:"new"}),f=>f.revoke(),f=>f.enrollment.setAvailable(false)]){
+  const f=await connectedFixture(t),c=await f.start(),signed=await f.key.prove(c.challenge,"connect"),pending=c.redeem(signed);
+  change(f);await assert.rejects(pending);assert.equal(c.pendingCount(),0);assert.equal(c.activeCount(),0);
+ }
+});
+test("revoked enrollment, expired credential or expired ticket denies channel admission before offer",async t=>{
+ for(const change of [f=>f.revoke(),f=>f.advance(60000),f=>f.advance(30000)]){
+  const f=await connectedFixture(t),c=await f.start(),ticket=await c.redeem(await f.key.prove(c.challenge,"connect"));change(f);
+  let offers=0;assert.throws(()=>c.connect(ticket.ticket,{send(){offers++},disconnect(){}}));assert.equal(offers,0);assert.equal(c.activeCount(),0);assert.equal(c.pendingCount(),0);
+ }
+});
+test("grant revocation during actual companion request closes channel and suppresses late result",async t=>{
+ const f=await connectedFixture(t),c=await f.start(),ticket=await c.redeem(await f.key.prove(c.challenge,"connect")),local=f.attach(c,ticket.ticket);local.approve();
+ const release=f.hold(),pending=c.echo("pending"),denied=assert.rejects(pending);
+ await new Promise(r=>setImmediate(r));assert.equal(f.requests(),1);
+ f.revokeGrant();assert.equal(c.revalidate(),false);release();await denied;
+ assert.equal(c.activeCount(),0);assert.equal(f.disconnects(),1);assert.equal(local.client.port,null);
+ await assert.rejects(c.echo("late"),{code:"denied"});
+});
+test("revoked device or consent change after readiness denies dispatch and closes exact lease",async t=>{
+ for(const change of [f=>f.revoke(),f=>f.patchCaller({consent:"new"}),f=>f.patchCompanion({active:false}),f=>f.enrollment.setAvailable(false)]){
+  const f=await connectedFixture(t),c=await f.start(),ticket=await c.redeem(await f.key.prove(c.challenge,"connect")),local=f.attach(c,ticket.ticket);local.approve();
+  change(f);await assert.rejects(c.echo("must not dispatch"),{code:"denied"});assert.equal(f.requests(),0);assert.equal(c.activeCount(),0);
+ }
 });

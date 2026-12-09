@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: Superior-MI-Labs/Browser-Extension
-          ref: 959d993e9ddf0fe833bd252c17f5595f5eef988c
+          ref: b7dae9266d4ce9186c5c8221b57fc6cb3aea763e
           path: upstream-extension
           persist-credentials: false
       - name: Actual cross-repository installation proof interoperability

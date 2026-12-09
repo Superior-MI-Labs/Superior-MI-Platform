@@ -14,7 +14,8 @@ export function createEnrollmentFixture({current,now=Date.now}){
  async function begin(publicJwk){
   assertAvailable();const c=current();if(!valid(c,now()))throw deny();
   const binding=Object.freeze(Object.fromEntries(fields.map(k=>[k,c[k]])));
-  const proof=await createInstallationProofChallenge({resource:c.resource,purpose:"enroll",publicJwk,authExpiresAt:c.expiresAt,now});
+  const jwk=Object.freeze({...publicJwk});
+  const proof=await createInstallationProofChallenge({resource:c.resource,purpose:"enroll",publicJwk:jwk,authExpiresAt:c.expiresAt,now});
   live(binding);
   let used=false;
   return Object.freeze({challenge:proof.challenge,cancel(){used=true;proof.revoke()},async redeem(signed){
@@ -25,7 +26,7 @@ export function createEnrollmentFixture({current,now=Date.now}){
    if(now()>=proof.challenge.expiresAt||receipt.purpose!=="enroll")throw deny();
    const key=binding.environment+":"+receipt.keyThumbprint;
    if(usedKeys.has(key))throw deny();
-   const record=Object.freeze({id:randomUUID(),environment:binding.environment,account:binding.account,generation:binding.generation,thumbprint:receipt.keyThumbprint,version:1,revoked:false});
+   const record=Object.freeze({id:randomUUID(),environment:binding.environment,account:binding.account,generation:binding.generation,thumbprint:receipt.keyThumbprint,publicJwk:jwk,version:1,revoked:false});
    usedKeys.set(key,record.id);records.set(record.id,record);return record;
   }});
  }
