@@ -10,7 +10,7 @@ import {pathToFileURL} from "node:url";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 const root=process.env.SMI_EXTENSION_ROOT;
 assert.ok(root&&isAbsolute(root),"Set SMI_EXTENSION_ROOT to the exact reviewed checkout");
-assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"}).trim(),"b7dae9266d4ce9186c5c8221b57fc6cb3aea763e");
+assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"}).trim(),"9fd8c1042697f6645cdc44f6ecfa2284c1fbfc74");
 const path=join(root,"website/sdk/installation-proof.js"),bytes=await readFile(path);
 assert.equal(createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex"),"6034448e2428a888c268dbcdbacb19868c784f3c");
 const {createInstallationKey}=await import(pathToFileURL(path).href);

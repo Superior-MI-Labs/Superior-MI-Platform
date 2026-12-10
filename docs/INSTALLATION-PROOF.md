@@ -25,3 +25,5 @@ Extension #39 reconciled with current main at `959d993e9ddf0fe833bd252c17f5595f5
 The [candidate enrollment and revocation lifecycle](ENROLLMENT.md) specifies how to compose this proof with authoritative account/approval state and conditional enrollment commit. No runtime route or storage is enabled.
 
 Extension #42 merged at `b7dae9266d4ce9186c5c8221b57fc6cb3aea763e`; CI now pins that released main commit (unchanged signer blob) and the actual companion-session SDK blob `3ee4c23dbd4ff8941761f0c5c326198ab85a4f8d` for the enrollment-to-connection composition experiment. Installed MV3 persistence and full synthetic-provider browser regression passed separately; no actual enrollment or remote connection enabled.
+
+Extension v0.4.21 merged at `9fd8c1042697f6645cdc44f6ecfa2284c1fbfc74` and published; the CI pin advances after independent exact parity checks for both signer and companion SDK blobs. This release changes account feedback, not cryptographic or connection behavior.
