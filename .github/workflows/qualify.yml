@@ -39,3 +39,25 @@ jobs:
         run: node --test experiments/installation-proof/*.test.mjs
         env:
           SMI_EXTENSION_ROOT: ${{ github.workspace }}/upstream-extension
+  postgres-transaction-experiment:
+    # Disposable database only. No access to hosted services, users or secrets.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: fixture-only-not-a-secret
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Qualify actual PostgreSQL transaction and restart behavior
+        run: node --test experiments/persistence/postgres.test.mjs
+        env:
+          SMI_FIXTURE_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
