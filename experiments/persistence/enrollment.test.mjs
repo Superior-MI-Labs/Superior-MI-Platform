@@ -12,6 +12,7 @@ import {pathToFileURL} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 import {beginEnrollmentAttempt} from "../installation-proof/enrollment-fixture.mjs";
+import {generateKeyPair,SignJWT,exportJWK,createLocalJWKSet,decodeJwt} from "jose";
 const run=promisify(execFile), container=process.env.SMI_FIXTURE_POSTGRES_CONTAINER,root=process.env.SMI_EXTENSION_ROOT;
 assert.match(container??"",/^[a-f0-9]{12,64}$/);
 assert.ok(root&&isAbsolute(root));
@@ -19,6 +20,10 @@ assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"})
 const path=join(root,"website/sdk/installation-proof.js"),bytes=await readFile(path);
 assert.equal(createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex"),"6034448e2428a888c268dbcdbacb19868c784f3c");
 const {createInstallationKey}=await import(pathToFileURL(path).href);
+const pluginRoot=process.env.SMI_PLUGIN_ROOT;
+assert.ok(pluginRoot&&isAbsolute(pluginRoot));
+assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:pluginRoot,encoding:"utf8"}).trim(),"66bed4310abfcee9165fa6d817b5f24d78e9b1b7");
+const {createStagingIdentityVerifiers,MCP_CLIENT}=await import(pathToFileURL(join(pluginRoot,"src/staging-identity.mjs")).href);
 const docker=async args=>(await run("docker",args,{timeout:20000,maxBuffer:256*1024})).stdout.trim();
 const sql=(user,statement)=>docker(["exec",container,"psql","-X","-U",user,"-d","postgres","-v","ON_ERROR_STOP=1","-Atq","-c",statement]);
 const admin=statement=>sql("postgres",statement), service=statement=>sql("smi_enrollment_service",statement);
@@ -118,6 +123,75 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   assert.equal(await binding(winner,randomUUID()),"");
   const id=record.split(":")[0];assert.equal(await revoke(winner,id),"2");
   assert.equal(await binding(winner),id+":2:true");
+ });
+
+ await t.test("real gateway verifier, actual signer and PostgreSQL commit share a fresh trusted account boundary",async()=>{
+  const origin="https://gateway.example.test",issuer="https://auth.example.test",client="client_fixtureExtension";
+  const pair=await generateKeyPair("RS256",{extractable:true});
+  const keyResolver=createLocalJWKSet({keys:[{...await exportJWK(pair.publicKey),kid:"fixture",alg:"RS256"}]});
+  let active=true,unavailable=false,checks=0,commits=0;
+  const verifier=createStagingIdentityVerifiers({origin,issuer,companionClientId:client,subjects:["fixture-A","fixture-B"],introspectionClientId:"client_fixtureVerifier",introspectionClientSecret:"fixture-only",keyResolver,
+   fetchImpl:async(url,request)=>{
+    checks++;
+    assert.equal(url.href,issuer+"/oauth2/introspection");
+    if(unavailable)throw Error("synthetic provider unavailable");
+    return Response.json({...decodeJwt(request.body.get("token")),active,token_type:"access_token"});
+   }});
+  async function sign(patch={}){
+   const iat=Math.floor(Date.now()/1000);
+   return new SignJWT({iss:issuer,aud:resource,sub:"fixture-A",client_id:client,sid:"fixture-consent-A",jti:randomUUID(),scope:"openid",iat,exp:iat+120,...patch}).setProtectedHeader({alg:"RS256",kid:"fixture"}).sign(pair.privateKey);
+  }
+  const key=await createInstallationKey({resource});t.after(()=>key.close());
+  const tokenA=await sign(),tokenB=await sign({sub:"fixture-B"}),otherConsent=await sign({sid:"fixture-consent-new"});
+  const orgToken=await sign({org_id:"fixture-org"}),mcpToken=await sign({aud:origin+"/mcp",client_id:MCP_CLIENT});
+  const generation=randomUUID();
+  let token=tokenA,approval={account:"fixture-A",generation,thumbprint:key.keyThumbprint,id:"fixture-approval",approved:true};
+  // ONLY fixture authority: the real gateway verifier derives the actor,
+  // whereas approval/generation still stand for a trusted future UI source.
+  // No caller-supplied principal, arbitrary origin, or raw token enters SQL.
+  async function current(){
+   const actor=await verifier.verifyCompanion(token);
+   const a=approval;
+   if(actor.organization!==undefined||a?.approved!==true||a.account!==actor.subject||a.generation!==generation||a.thumbprint!==key.keyThumbprint)throw Error("approval denied");
+   return {environment:env,account:actor.subject,client:actor.clientId,resource:actor.audience,consent:actor.consentId,context:"personal",generation:a.generation,approval:a.id,approved:true,active:true,expiresAt:actor.expiresAt};
+  }
+  const begin=()=>beginEnrollmentAttempt({current,publicJwk:key.publicJwk,commit:async write=>{
+   commits++;
+   assert.deepEqual(Object.keys(write).sort(),["account","deadline","environment","generation","publicJwk","thumbprint"]);
+   const id=await register(write.account,{generation:write.generation,thumbprint:write.thumbprint,jwk:write.publicJwk,deadline:write.deadline},{environment:write.environment});
+   return id?{id,...write,version:1,revoked:false}:null;
+  }});
+  const initial=await admin("SELECT count(*) FROM enrollment.installations");
+  // Role and organization substitutes must never issue an enrollment proof.
+  for(const wrong of [mcpToken,orgToken,tokenB]){
+   token=wrong;await assert.rejects(begin(),{code:"denied"});
+  }
+  token=tokenA;
+  // The same real verifier checks the current credential again before
+  // redemption. An altered consent, revoked token or unavailable provider
+  // cannot reach the durable store even with valid key possession.
+  for(const change of ["account","consent","inactive","unavailable","approval","key"]){
+   token=tokenA;active=true;unavailable=false;approval={account:"fixture-A",generation,thumbprint:key.keyThumbprint,id:"fixture-approval",approved:true};
+   const p=await begin(),signed=await key.prove(p.challenge,"enroll");
+   if(change==="account"){token=tokenB;approval={...approval,account:"fixture-B"};}
+   if(change==="consent")token=otherConsent;
+   if(change==="inactive")active=false;
+   if(change==="unavailable")unavailable=true;
+   if(change==="approval")approval={...approval,id:"fixture-approval-new"};
+   if(change==="key")approval={...approval,thumbprint:"different-key"};
+   await assert.rejects(p.redeem(signed),{code:"denied"});
+   assert.equal(commits,0);
+  }
+  assert.equal(await admin("SELECT count(*) FROM enrollment.installations"),initial);
+  token=tokenA;active=true;unavailable=false;approval={account:"fixture-A",generation,thumbprint:key.keyThumbprint,id:"fixture-approval",approved:true};
+  const before=checks,p=await begin(),signed=await key.prove(p.challenge,"enroll"),record=await p.redeem(signed);
+  assert.equal(checks-before,5);assert.equal(commits,1);
+  assert.equal(record.account,"fixture-A");assert.equal(record.thumbprint,key.keyThumbprint);
+  assert.equal(await lookup("fixture-A",record.id),"1:false");
+  assert.equal(await lookup("fixture-B",record.id),"");
+  await assert.rejects(p.redeem(signed),{code:"denied"});
+  assert.equal(await revoke("fixture-A",record.id),"2");
+  assert.equal(await lookup("fixture-A",record.id),"2:true");
  });
 
 });
