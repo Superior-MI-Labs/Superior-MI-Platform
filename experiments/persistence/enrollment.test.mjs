@@ -75,11 +75,16 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
  await t.test("expired proof deadline and failed event insertion cannot leave an enrollment",async()=>{
   const expired=await proved(t);assert.equal(await register(winner,expired,{deadline:Date.now()-1}),"");
   const fresh=await proved(t);
+  for(const jwk of [{...fresh.jwk,kty:null},{...fresh.jwk,crv:null},{...fresh.jwk,x:null},{...fresh.jwk,d:"never-store-private-material"},{kty:"EC",crv:"P-256"}])
+   await assert.rejects(register(winner,fresh,{jwk}));
+  assert.equal(await admin("SELECT count(*) FROM enrollment.installations"),"2");
   // Force a real transaction failure, then restore the fixture constraint.
   await admin("ALTER TABLE enrollment.events ADD CONSTRAINT fixture_fail CHECK (kind<>'registered') NOT VALID");
   try{await assert.rejects(register(winner,fresh));assert.equal(await admin("SELECT count(*) FROM enrollment.installations"),"2")}
   finally{await admin("ALTER TABLE enrollment.events DROP CONSTRAINT fixture_fail")}
-  const recovered=await register(winner,fresh);assert.ok(recovered);
+  // Known rollback only; use a separate newly proved candidate. Never model
+  // an unknown commit outcome as a safe retry of a consumed challenge.
+  const recovered=await register(winner,await proved(t));assert.ok(recovered);
   assert.equal(await admin("SELECT count(*) FROM enrollment.events WHERE kind='registered'"),"3");
  });
  await t.test("unavailable database produces no authorized result; restart preserves retirement and events",async()=>{
