@@ -68,8 +68,16 @@ jobs:
           ref: 9fd8c1042697f6645cdc44f6ecfa2284c1fbfc74
           path: upstream-extension
           persist-credentials: false
+      - name: Check out reviewed actual gateway identity verifier
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Superior-MI-Labs/OpenAI-Plugin
+          ref: 66bed4310abfcee9165fa6d817b5f24d78e9b1b7
+          path: upstream-plugin
+          persist-credentials: false
       - name: Qualify actual PostgreSQL transaction, recovery and enrollment storage
         run: node --test --test-concurrency=1 experiments/persistence/*.test.mjs
         env:
           SMI_FIXTURE_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          SMI_PLUGIN_ROOT: ${{ github.workspace }}/upstream-plugin
           SMI_EXTENSION_ROOT: ${{ github.workspace }}/upstream-extension
