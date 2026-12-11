@@ -1,5 +1,5 @@
-// Single-process, test-only pending enrollment owner. This is not an HTTP
-// route, identity verifier, grant store, or distributed admission authority.
+// Bounded single-process pending owner; no routes, verifier or grant store.
+// Entries retain only finite trusted scope, proof state, deadline and phase.
 import {beginEnrollmentAttempt} from "./enrollment-fixture.mjs";
 const fail=code=>Object.assign(Error("Enrollment "+code),{code});
 const text=v=>typeof v==="string"&&v.length>0&&v.length<=200&&!/[\x00-\x20\x7f]/.test(v);
@@ -14,8 +14,6 @@ export function createPendingEnrollments({now=Date.now,limit=32,perAccount=2,ttl
  function stop(e){
   if(e.stopped)return;
   e.stopped=true;e.attempt?.cancel();
-  // Pending external operations still occupy their reservation until they
-  // settle. A hung dependency cannot be used to bypass the work quota.
   if(e.phase==="ready")release(e);
  }
  function shutdown(){closed=true;for(const e of entries.values())stop(e)}
@@ -30,45 +28,60 @@ export function createPendingEnrollments({now=Date.now,limit=32,perAccount=2,ttl
   const at=sweep();
   return at!==null&&!closed&&!e.stopped&&entries.get(e.slot)===e&&at<e.deadline;
  }
- async function begin({scope,current,publicJwk,commit}={}){
+ function find(scope,attemptId){
+  if(typeof attemptId!=="string"||!/^[A-Za-z0-9_-]{43}$/.test(attemptId))return null;
+  const e=entries.get(JSON.stringify([scope?.environment,scope?.generation]));
+  return e&&same(scope,e.binding)&&e.attempt?.challenge.challengeId===attemptId?e:null;
+ }
+ // Request-local wrapper: never stored in the registry or returned handle.
+ function scopedCurrent(e,current,signal){
+  return async options=>{
+   if(!live(e)||signal?.aborted)throw fail("denied");
+   const c=await current(options);
+   if(!live(e)||signal?.aborted||!same(c,e.binding)||!Number.isSafeInteger(c.expiresAt))throw fail("denied");
+   return {...c,expiresAt:Math.min(c.expiresAt,e.deadline)};
+  };
+ }
+ async function begin({scope,current,publicJwk,signal}={}){
   const at=sweep();
-  if(at===null||closed||!text(scope?.environment)||!text(scope?.account)||!uuid(scope?.generation)||typeof current!=="function"||typeof commit!=="function")throw fail("denied");
-  // The calling server must have independently verified this scope. Recheck
-  // against the fresh authority source; never use these as request claims.
+  if(at===null||closed||signal?.aborted||!text(scope?.environment)||!text(scope?.account)||!uuid(scope?.generation)||typeof current!=="function")throw fail("denied");
   const binding=Object.freeze({environment:scope.environment,account:scope.account,generation:scope.generation});
   const slot=JSON.stringify([binding.environment,binding.generation]);
   if(entries.has(slot))throw fail("busy");
   if(entries.size>=limit||[...entries.values()].filter(e=>e.binding.environment===binding.environment&&e.binding.account===binding.account).length>=perAccount)throw fail("quota");
   const e={slot,binding,deadline:at+ttlMs,phase:"creating",stopped:false,attempt:null};
-  entries.set(slot,e); // Reserve synchronously, before any asynchronous check.
+  entries.set(slot,e);
   try{
-   e.attempt=await beginEnrollmentAttempt({publicJwk,now,current:async()=>{
-    if(!live(e))throw fail("denied");
-    const c=await current();
-    if(!live(e)||!same(c,binding)||!Number.isSafeInteger(c.expiresAt))throw fail("denied");
-    return {...c,expiresAt:Math.min(c.expiresAt,e.deadline)};
-   },commit:async write=>{
-    if(!live(e)||!same(write,binding))return null;
-    // No blind retry or compensation once an actual submission has started.
-    return commit(write);
-   }});
+   e.attempt=await beginEnrollmentAttempt({publicJwk,now,signal,deadline:e.deadline,current:scopedCurrent(e,current,signal)});
    e.deadline=Math.min(e.deadline,e.attempt.challenge.expiresAt);
-   if(!live(e))throw fail("denied");
+   if(signal?.aborted||!live(e))throw fail("denied");
    e.phase="ready";
-   return Object.freeze({challenge:e.attempt.challenge,cancel:()=>stop(e),async redeem(signed){
-    if(e.phase!=="ready"||!live(e))throw fail("denied");
-    e.phase="redeeming"; // Before await: one presentation, including failures.
-    try{return await e.attempt.redeem(signed)}
-    finally{e.attempt.cancel();e.stopped=true;release(e)}
-   }});
+   return e.attempt.challenge;
   }catch{
    e.attempt?.cancel();e.stopped=true;release(e);throw fail("denied");
   }
+ }
+ async function redeem({scope,attemptId,signed,current,commit,signal}={}){
+  sweep();
+  const e=find(scope,attemptId);
+  // A foreign scope cannot consume the legitimate owner's attempt. Scope
+  // MUST be independently verified by the request adapter before this call.
+  if(!e||e.phase!=="ready"||!live(e)||signal?.aborted||typeof current!=="function"||typeof commit!=="function")throw fail("denied");
+  e.phase="redeeming";
+  try{return await e.attempt.redeem(signed,{signal,current:scopedCurrent(e,current,signal),commit:async(write,options)=>{
+   if(!live(e)||signal?.aborted||!same(write,e.binding))return null;
+   return commit(write,options);
+  }})}
+  finally{e.attempt.cancel();e.stopped=true;release(e)}
+ }
+ function cancel({scope,attemptId}={}){
+  sweep();const e=find(scope,attemptId);
+  if(!e||e.stopped)return false;stop(e);return true;
  }
  function cancelAccount(scope){
   sweep();let count=0;
   for(const e of entries.values())if(!e.stopped&&e.binding.environment===scope?.environment&&e.binding.account===scope?.account){stop(e);count++}
   return count;
  }
- return Object.freeze({begin,cancelAccount,shutdown,pendingCount(){sweep();return entries.size}});
+ return Object.freeze({begin,redeem,cancel,cancelAccount,shutdown,pendingCount(){sweep();return entries.size}});
 }

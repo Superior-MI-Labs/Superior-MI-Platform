@@ -11,7 +11,7 @@ import {join,isAbsolute} from "node:path";
 import {pathToFileURL} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
-import {beginEnrollmentAttempt} from "../installation-proof/enrollment-fixture.mjs";
+import {beginFixtureAttempt as beginEnrollmentAttempt} from "../installation-proof/enrollment-fixture.mjs";
 import {createPendingEnrollments} from "../installation-proof/pending-enrollments.mjs";
 import {generateKeyPair,SignJWT,exportJWK,createLocalJWKSet,decodeJwt} from "jose";
 const run=promisify(execFile), container=process.env.SMI_FIXTURE_POSTGRES_CONTAINER,root=process.env.SMI_EXTENSION_ROOT;
@@ -150,19 +150,23 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   // ONLY fixture authority: the real gateway verifier derives the actor,
   // whereas approval/generation still stand for a trusted future UI source.
   // No caller-supplied principal, arbitrary origin, or raw token enters SQL.
-  async function current(){
-   const actor=await verifier.verifyCompanion(token);
+  function currentFor(requestToken){return async()=>{
+   const actor=await verifier.verifyCompanion(requestToken);
    const a=approval;
    if(actor.organization!==undefined||a?.approved!==true||a.account!==actor.subject||a.generation!==generation||a.thumbprint!==key.keyThumbprint)throw Error("approval denied");
    return {environment:env,account:actor.subject,client:actor.clientId,resource:actor.audience,consent:actor.consentId,context:"personal",generation:a.generation,approval:a.id,approved:true,active:true,expiresAt:actor.expiresAt};
-  }
+  }}
   const pending=createPendingEnrollments();t.after(()=>pending.shutdown());
-  const begin=()=>pending.begin({scope:{environment:env,account:"fixture-A",generation},current,publicJwk:key.publicJwk,commit:async write=>{
+  const scope={environment:env,account:"fixture-A",generation};
+  const begin=async()=>{
+   const challenge=await pending.begin({scope,current:currentFor(token),publicJwk:key.publicJwk});
+   return {challenge,redeem:signed=>pending.redeem({scope,attemptId:challenge.challengeId,signed,current:currentFor(token),commit:async write=>{
    commits++;
    assert.deepEqual(Object.keys(write).sort(),["account","deadline","environment","generation","publicJwk","thumbprint"]);
    const id=await register(write.account,{generation:write.generation,thumbprint:write.thumbprint,jwk:write.publicJwk,deadline:write.deadline},{environment:write.environment});
    return id?{id,...write,version:1,revoked:false}:null;
-  }});
+  }})};
+  };
   const initial=await admin("SELECT count(*) FROM enrollment.installations");
   // Role and organization substitutes must never issue an enrollment proof.
   for(const wrong of [mcpToken,orgToken,tokenB]){

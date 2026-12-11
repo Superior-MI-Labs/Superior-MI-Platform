@@ -69,7 +69,7 @@ test("mutated challenge after signing starts cannot change signed bytes or lifet
  assert.equal((await p.verify(await pending)).keyThumbprint,f.key.keyThumbprint);
 });
 
-import {createEnrollmentFixture,beginEnrollmentAttempt} from "./enrollment-fixture.mjs";
+import {createEnrollmentFixture,beginFixtureAttempt as beginEnrollmentAttempt} from "./enrollment-fixture.mjs";
 async function enrollment(t){
  let at=epoch,ctx={environment:"staging",account:"A",client:"extension",resource,consent:"consent-A",context:"personal",generation:"install-A",approval:"approval-A",approved:true,active:true,expiresAt:epoch+60000};
  const key=await createInstallationKey({resource,now:()=>at});t.after(()=>key.close());
@@ -236,8 +236,13 @@ async function pendingFixture(t,{limit=2,perAccount=1,ttlMs=30000}={}){
  const key=await createInstallationKey({resource,now});t.after(()=>key.close());
  let calls=0;
  const scope=(account="A",generation=randomUUID(),environment="fixture")=>({environment,account,generation});
- function begin(s,patch={}){
-  return ledger.begin({scope:s,publicJwk:key.publicJwk,current:async()=>({...s,client:"extension",resource,consent:"consent",context:"personal",approval:"approval",approved:true,active:true,expiresAt:epoch+60000}),commit:async write=>{calls++;return {id:randomUUID(),...write,version:1,revoked:false}},...patch});
+ async function begin(s,patch={}){
+  const current=async()=>({...s,client:"extension",resource,consent:"consent",context:"personal",approval:"approval",approved:true,active:true,expiresAt:epoch+60000});
+  const commit=async write=>{calls++;return {id:randomUUID(),...write,version:1,revoked:false}};
+  const challenge=await ledger.begin({scope:s,publicJwk:key.publicJwk,current:patch.current??current,signal:patch.signal});
+  // Convenience wrapper lives only in tests; the pending owner stores no
+  // request dependency. Supply a new request context on every redemption.
+  return {challenge,cancel:()=>ledger.cancel({scope:s,attemptId:challenge.challengeId}),redeem:(signed,opts={})=>ledger.redeem({scope:s,attemptId:challenge.challengeId,signed,current:patch.current??current,commit:patch.commit??commit,...opts})};
  }
  return {ledger,key,scope,begin,now,advance:n=>at+=n,calls:()=>calls};
 }
@@ -288,4 +293,38 @@ test("wrong fresh account denies creation; cancellation during commit remains un
  assert.equal(f.ledger.pendingCount(),1);await assert.rejects(f.begin(a),{code:"busy"});
  gate.resolve();await rejected;assert.equal(f.ledger.pendingCount(),0);assert.equal(writes,1);
  await assert.rejects(p.redeem("invalid"),{code:"denied"});
+});
+
+test("pending registry exposes only challenge; issuance context and abort do not become redemption authority",async t=>{
+ const f=await pendingFixture(t),scope=f.scope(),issued=new AbortController();let issueCalls=0,redeemCalls=0,writes=0;
+ const context={...scope,client:"extension",resource,consent:"consent",context:"personal",approval:"approval",approved:true,active:true,expiresAt:epoch+60000};
+ const challenge=await f.ledger.begin({scope,publicJwk:f.key.publicJwk,signal:issued.signal,current:async()=>{issueCalls++;return {...context,accessToken:"issue-only-secret"}}});
+ assert.deepEqual(Object.keys(challenge).sort(),["challengeId","expiresAt","signingInput"]);
+ issued.abort(); // The completed issue request no longer owns the attempt.
+ const signed=await f.key.prove(challenge,"enroll");
+ const request={scope,attemptId:challenge.challengeId,signed,current:async()=>{redeemCalls++;return {...context,accessToken:"redeem-only-secret"}},commit:async(write,options)=>{
+  writes++;assert.deepEqual(Object.keys(write).sort(),["account","deadline","environment","generation","publicJwk","thumbprint"]);
+  assert.ok(options.deadline<=challenge.expiresAt);return {id:randomUUID(),...write,version:1,revoked:false};
+ }};
+ assert.equal(f.ledger.cancel({scope:{...scope,account:"B"},attemptId:challenge.challengeId}),false);
+ await assert.rejects(f.ledger.redeem({...request,scope:{...scope,account:"B"}}),{code:"denied"});
+ assert.equal(redeemCalls,0);assert.equal(f.ledger.pendingCount(),1);
+ const result=await f.ledger.redeem(request);assert.equal(result.account,scope.account);
+ assert.equal(issueCalls,2);assert.equal(redeemCalls,3);assert.equal(writes,1);
+ assert.equal(f.ledger.pendingCount(),0);
+ await assert.rejects(f.ledger.redeem(request),{code:"denied"});
+});
+test("request abort before commit denies, after submission is unknown; no hidden quota release",async t=>{
+ const f=await pendingFixture(t),scope=f.scope(),abort=new AbortController(),gate=deferredEnrollment(),entered=deferredEnrollment();
+ const context={...scope,client:"extension",resource,consent:"consent",context:"personal",approval:"approval",approved:true,active:true,expiresAt:epoch+60000};
+ const p=await f.begin(scope),signed=await f.key.prove(p.challenge,"enroll");
+ const pending=p.redeem(signed,{signal:abort.signal,current:async()=>{entered.resolve();await gate.promise;return context}});
+ const rejected=assert.rejects(pending,{code:"denied"});await entered.promise;abort.abort();
+ assert.equal(f.ledger.pendingCount(),1);gate.resolve();await rejected;assert.equal(f.calls(),0);assert.equal(f.ledger.pendingCount(),0);
+ const q=await f.begin(scope),late=new AbortController(),committing=deferredEnrollment(),finish=deferredEnrollment();
+ const second=q.redeem(await f.key.prove(q.challenge,"enroll"),{signal:late.signal,commit:async(write,{signal})=>{
+  assert.equal(signal,late.signal);committing.resolve();await finish.promise;return {id:randomUUID(),...write,version:1,revoked:false};
+ }});
+ const unknown=assert.rejects(second,{code:"outcome-unknown"});await committing.promise;late.abort();assert.equal(f.ledger.pendingCount(),1);
+ finish.resolve();await unknown;assert.equal(f.ledger.pendingCount(),0);
 });

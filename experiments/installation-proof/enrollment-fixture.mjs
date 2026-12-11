@@ -1,70 +1,84 @@
-// Design experiment only; no production API, storage, routes, or grants.
-// Context represents trusted independent verification and human approval.
+// Design experiment; no production API, storage, routes, or grants.
+// Trusted independent verification and approval are request dependencies.
 import {randomUUID} from "node:crypto";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 const fields=["environment","account","client","resource","consent","context","generation","approval"];
 const deny=()=>Object.assign(Error("Enrollment denied"),{code:"denied"});
 const unknown=()=>Object.assign(Error("Enrollment outcome unknown; reconcile using current account"),{code:"outcome-unknown"});
 const match=(a,b)=>fields.every(k=>a[k]===b[k]);
-const valid=(c,at)=>c&&c.approved===true&&c.active===true&&c.context==="personal"&&fields.every(k=>typeof c[k]==="string"&&c[k].length>0)&&Number.isSafeInteger(c.expiresAt)&&c.expiresAt>at;
-// One attempt, shared by the memory fixture and the disposable PG experiment.
-// current() must independently verify current authority on EVERY call; no
-// request-provided principal or cached allow. commit() accepts only values
-// derived here. A null commit is a known refusal; a thrown storage error is
-// conservatively an unknown outcome. No automatic retries.
-export async function beginEnrollmentAttempt({current,commit,publicJwk,now=Date.now}){
- const at=now();
- if(!Number.isSafeInteger(at)||typeof current!=="function"||typeof commit!=="function")throw deny();
- // Snapshot before the first asynchronous authority read.
- const jwk=Object.freeze({...publicJwk});
- let cancelled=false,used=false;
- async function read(){
-  try{
-   const c=Object.freeze({...await current()});
-   if(cancelled||!valid(c,now()))throw deny();
-   return c;
-  }catch{throw deny()}
- }
- const initial=await read(),binding=Object.freeze(Object.fromEntries(fields.map(k=>[k,initial[k]])));
- const proof=await createInstallationProofChallenge({resource:initial.resource,purpose:"enroll",publicJwk:jwk,authExpiresAt:initial.expiresAt,now});
- let deadline=proof.challenge.expiresAt;
- async function live(){
-  const c=await read();
-  if(!match(c,binding))throw deny();
-  deadline=Math.min(deadline,c.expiresAt);
-  if(cancelled||now()>=deadline)throw deny();
- }
- try{await live()}catch(e){proof.revoke();throw e}
+const valid=(c,at)=>c&&c.approved===true&&c.active===true&&c.context==="personal"&&fields.every(k=>typeof c[k]==="string"&&c[k].length>0&&c[k].length<=512&&!/[\x00-\x20\x7f]/.test(c[k]))&&Number.isSafeInteger(c.expiresAt)&&Number.isSafeInteger(at)&&c.expiresAt>at;
+async function read(current,now,signal,deadline){
+ try{
+  if(signal?.aborted||typeof current!=="function")throw deny();
+  const raw=await current({signal,deadline});
+  // Select only the primitive binding and expiry; never retain tokens,
+  // provider response objects, arbitrary metadata or request callbacks.
+  const c=Object.freeze({...Object.fromEntries(fields.map(k=>[k,raw?.[k]])),approved:raw?.approved,active:raw?.active,expiresAt:raw?.expiresAt});
+  if(signal?.aborted||!valid(c,now()))throw deny();
+  return c;
+ }catch{throw deny()}
+}
+// Separate factory: the pending object never closes over issuance parameters,
+// request-scoped current(), credential, signal, or storage callback.
+function createAttempt({binding,jwk,proof,deadline:initialDeadline,now}){
+ let deadline=initialDeadline,cancelled=false,used=false;
  function cancel(){cancelled=true;used=true;proof.revoke()}
- return Object.freeze({challenge:proof.challenge,cancel,async redeem(signed){
+ return Object.freeze({challenge:proof.challenge,cancel,async redeem(signed,{current,commit,signal}={}){
   if(used)throw deny();
   used=true;
+  async function live(){
+   if(cancelled||signal?.aborted||now()>=deadline)throw deny();
+   const c=await read(current,now,signal,deadline);
+   if(!match(c,binding))throw deny();
+   deadline=Math.min(deadline,c.expiresAt);
+   if(cancelled||signal?.aborted||now()>=deadline)throw deny();
+  }
   try{
+   if(typeof commit!=="function")throw deny();
    await live();
    const receipt=await proof.verify(signed);
    await live();
-   if(cancelled||now()>=deadline||receipt.purpose!=="enroll")throw deny();
-   // Only the minimum durable binding enters storage. Approval, provider
-   // consent and credentials remain at the verifying authority boundary.
+   if(cancelled||signal?.aborted||now()>=deadline||receipt.purpose!=="enroll")throw deny();
    const write=Object.freeze({environment:binding.environment,account:binding.account,generation:binding.generation,thumbprint:receipt.keyThumbprint,publicJwk:jwk,deadline});
    let record;
-   try{record=await commit(write)}catch{throw unknown()}
+   try{record=await commit(write,{signal,deadline})}catch{throw unknown()}
    if(record===null)throw deny();
-   // A committed result must not be disclosed under a changed identity or
-   // expired/cancelled attempt. This is not a rollback. Reconcile later.
    try{
-    if(!record||typeof record.id!=="string"||!record.id||record.environment!==write.environment||record.account!==write.account||record.generation!==write.generation||record.thumbprint!==write.thumbprint||record.version!==1||record.revoked!==false)throw unknown();
+    // Snapshot the finite receipt before the final asynchronous check.
+    const r=Object.freeze({id:record?.id,environment:record?.environment,account:record?.account,generation:record?.generation,thumbprint:record?.thumbprint,version:record?.version,revoked:record?.revoked});
+    if(typeof r.id!=="string"||!r.id||r.environment!==write.environment||r.account!==write.account||r.generation!==write.generation||r.thumbprint!==write.thumbprint||r.version!==1||r.revoked!==false)throw unknown();
     await live();
+    return Object.freeze({...r,publicJwk:jwk});
    }catch{throw unknown()}
-   return Object.freeze({id:record.id,environment:write.environment,account:write.account,generation:write.generation,thumbprint:write.thumbprint,publicJwk:jwk,version:1,revoked:false});
   }finally{proof.revoke()}
  }});
+}
+// Issue with a fresh request dependency; redeem requires a separate one.
+// A deadline is supplied to dependencies; they must actually enforce it.
+export async function beginEnrollmentAttempt({current,publicJwk,now=Date.now,signal,deadline:limit}={}){
+ const at=now();
+ if(!Number.isSafeInteger(at)||signal?.aborted||typeof current!=="function"||limit!==undefined&&(!Number.isSafeInteger(limit)||limit<=at))throw deny();
+ const jwk=Object.freeze({...publicJwk});
+ const initial=await read(current,now,signal,limit),binding=Object.freeze(Object.fromEntries(fields.map(k=>[k,initial[k]])));
+ const proof=await createInstallationProofChallenge({resource:initial.resource,purpose:"enroll",publicJwk:jwk,authExpiresAt:Math.min(initial.expiresAt,limit??Infinity),now});
+ try{
+  const c=await read(current,now,signal,proof.challenge.expiresAt);
+  const deadline=Math.min(proof.challenge.expiresAt,c.expiresAt);
+  if(signal?.aborted||!match(c,binding)||now()>=deadline)throw deny();
+  return createAttempt({binding,jwk,proof,deadline,now});
+ }catch(e){proof.revoke();throw e}
+}
+// Test-only convenience adapter for legacy synthetic connection fixtures.
+// Never use this closure-bearing wrapper as a pending network record.
+export async function beginFixtureAttempt({current,commit,...options}){
+ const p=await beginEnrollmentAttempt({...options,current});
+ return Object.freeze({challenge:p.challenge,cancel:p.cancel,redeem:signed=>p.redeem(signed,{current,commit})});
 }
 export function createEnrollmentFixture({current,now=Date.now}){
  const records=new Map(),usedKeys=new Map();let available=true;
  function assertAvailable(){if(!available)throw deny()}
  function begin(publicJwk){
-  return beginEnrollmentAttempt({current:()=>{assertAvailable();return current()},publicJwk,now,commit:write=>{
+  return beginFixtureAttempt({current:()=>{assertAvailable();return current()},publicJwk,now,commit:write=>{
    // The in-memory fixture has a synchronous authoritative commit.
    const c=current();assertAvailable();
    if(!valid(c,now())||c.environment!==write.environment||c.account!==write.account||c.generation!==write.generation||now()>=write.deadline)throw deny();
