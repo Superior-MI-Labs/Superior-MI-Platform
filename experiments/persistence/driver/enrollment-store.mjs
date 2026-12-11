@@ -37,10 +37,13 @@ export function createEnrollmentStore({port,database="postgres",password,isReady
    const result=await client.query({text,values,query_timeout:timeout});
    if(!valid())throw fail("unavailable");
    return result.rows;
-  }catch{
+  }catch(error){
    release(true);
    // Once submitted a write may have committed, even on transport failure.
-   throw fail(write&&submitted?"outcome-unknown":"unavailable");
+   const e=fail(write&&submitted?"outcome-unknown":"unavailable");
+   e.stage=submitted?"submitted":client?"acquired":"connect";
+   e.driverCode=/^(?:[0-9A-Z]{5}|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE)$/.test(error?.code??"")?error.code:"other";
+   throw e;
   }finally{
    signal?.removeEventListener("abort",abort);release();active--;
   }

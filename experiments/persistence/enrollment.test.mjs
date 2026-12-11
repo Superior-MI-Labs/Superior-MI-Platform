@@ -262,7 +262,12 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
  });
 
  await t.test("parameterized driver enforces scope, readiness, lock budget and request abort",async()=>{
-  const port=Number(process.env.SMI_FIXTURE_POSTGRES_PORT),password="fixture-driver-only";
+  // Docker may assign a new ephemeral host port on stop/start. Read the
+  // current mapping of the same CI-owned container after the restart.
+  const mapped=await docker(["port",container,"5432/tcp"]);
+  const ipv4=mapped.split("\n").find(line=>/^0\.0\.0\.0:\d+$/.test(line.trim()));
+  assert.ok(ipv4,"current fixture port mapping unavailable");
+  const port=Number(ipv4.trim().split(":").pop()),password="fixture-driver-only";
   await admin("ALTER ROLE smi_enrollment_service PASSWORD "+lit(password));
   let ready=false;
   const store=createEnrollmentStore({port,password,isReady:()=>ready,max:2});t.after(()=>store.close());

@@ -77,16 +77,11 @@ jobs:
           ref: 66bed4310abfcee9165fa6d817b5f24d78e9b1b7
           path: upstream-plugin
           persist-credentials: false
-      - name: Resolve candidate driver lock (review before merge)
+      - name: Install and audit locked fixture driver
         working-directory: experiments/persistence/driver
         run: |
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           npm ci --ignore-scripts --no-audit --no-fund
           npm audit --omit=dev --audit-level=high
-          echo SMI_DRIVER_LOCK_BEGIN
-          base64 -w0 package-lock.json
-          echo
-          echo SMI_DRIVER_LOCK_END
       - name: Qualify actual PostgreSQL transaction, recovery and enrollment storage
         run: node --test --test-concurrency=1 experiments/persistence/*.test.mjs
         env:
