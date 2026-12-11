@@ -66,6 +66,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $fn$
  FROM enrollment.installations i
  WHERE i.environment=p_environment AND i.account=p_account AND i.id=p_id
 $fn$;
+-- Reconcile an unknown registration reply using exact trusted account and
+-- the installation's original proof-derived key/generation. Never upsert or
+-- retry a consumed challenge. This returns state, not a grant.
+CREATE FUNCTION enrollment.lookup_binding(p_environment text,p_account text,p_generation uuid,p_thumbprint text)
+RETURNS TABLE(id uuid,version integer,revoked boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $fn$
+ SELECT i.id,i.version,i.revoked_at IS NOT NULL
+ FROM enrollment.installations i
+ WHERE i.environment=p_environment AND i.account=p_account AND i.generation=p_generation AND i.thumbprint=p_thumbprint
+$fn$;
 CREATE FUNCTION enrollment.revoke(p_environment text,p_account text,p_id uuid,p_expected integer)
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $fn$
 DECLARE current_version integer;
@@ -84,6 +94,6 @@ $fn$;
 REVOKE ALL ON ALL TABLES IN SCHEMA enrollment FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA enrollment FROM PUBLIC;
 GRANT USAGE ON SCHEMA enrollment TO smi_enrollment_service;
-GRANT EXECUTE ON FUNCTION enrollment.register(text,text,uuid,text,jsonb,bigint), enrollment.lookup(text,text,uuid), enrollment.revoke(text,text,uuid,integer) TO smi_enrollment_service;
+GRANT EXECUTE ON FUNCTION enrollment.register(text,text,uuid,text,jsonb,bigint), enrollment.lookup(text,text,uuid), enrollment.lookup_binding(text,text,uuid,text), enrollment.revoke(text,text,uuid,integer) TO smi_enrollment_service;
 RESET ROLE;
 COMMIT;

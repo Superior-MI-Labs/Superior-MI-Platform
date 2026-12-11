@@ -11,6 +11,7 @@ import {join,isAbsolute} from "node:path";
 import {pathToFileURL} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
+import {beginEnrollmentAttempt} from "../installation-proof/enrollment-fixture.mjs";
 const run=promisify(execFile), container=process.env.SMI_FIXTURE_POSTGRES_CONTAINER,root=process.env.SMI_EXTENSION_ROOT;
 assert.match(container??"",/^[a-f0-9]{12,64}$/);
 assert.ok(root&&isAbsolute(root));
@@ -99,4 +100,24 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   assert.equal(await admin("SELECT count(*) FROM enrollment.events WHERE kind='revoked'"),"1");
   assert.equal(await register(winner,p,{deadline:Date.now()+30000}),"");
  });
+ await t.test("actual storage commit through shared one-use attempt; lost reply reconciles without replay",async()=>{
+  const key=await createInstallationKey({resource});t.after(()=>key.close());
+  const ctx={environment:env,account:winner,client:"fixture-extension",resource,consent:"fixture-consent",context:"personal",generation:randomUUID(),approval:"fixture-approval",approved:true,active:true,expiresAt:Date.now()+60000};
+  let calls=0;
+  const p=await beginEnrollmentAttempt({current:async()=>({...ctx}),publicJwk:key.publicJwk,commit:async write=>{
+   calls++;
+   const id=await register(write.account,{generation:write.generation,thumbprint:write.thumbprint,jwk:write.publicJwk,deadline:write.deadline},{environment:write.environment});
+   assert.ok(id);throw Error("simulated lost response after real durable commit");
+  }});
+  const signed=await key.prove(p.challenge,"enroll");
+  await assert.rejects(p.redeem(signed),{code:"outcome-unknown"});
+  await assert.rejects(p.redeem(signed),{code:"denied"});assert.equal(calls,1);
+  const binding=(account,generation=ctx.generation,thumbprint=key.keyThumbprint)=>service("SELECT id || ':' || version || ':' || revoked FROM enrollment.lookup_binding("+[env,account,generation,thumbprint].map(lit).join(",")+")");
+  const record=await binding(winner);assert.match(record,/^[a-f0-9-]{36}:1:false$/);
+  assert.equal(await binding(winner==="fixture-A"?"fixture-B":"fixture-A"),"");
+  assert.equal(await binding(winner,randomUUID()),"");
+  const id=record.split(":")[0];assert.equal(await revoke(winner,id),"2");
+  assert.equal(await binding(winner),id+":2:true");
+ });
+
 });
