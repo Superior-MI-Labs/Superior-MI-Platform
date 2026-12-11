@@ -13,6 +13,7 @@ import {setTimeout as delay} from "node:timers/promises";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 import {beginFixtureAttempt as beginEnrollmentAttempt} from "../installation-proof/enrollment-fixture.mjs";
 import {createPendingEnrollments} from "../installation-proof/pending-enrollments.mjs";
+import {createEnrollmentStore} from "./driver/enrollment-store.mjs";
 import {generateKeyPair,SignJWT,exportJWK,createLocalJWKSet,decodeJwt} from "jose";
 const run=promisify(execFile), container=process.env.SMI_FIXTURE_POSTGRES_CONTAINER,root=process.env.SMI_EXTENSION_ROOT;
 assert.match(container??"",/^[a-f0-9]{12,64}$/);
@@ -258,6 +259,45 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   assert.equal(await lookup(winner,presentId),"2:true");
   assert.equal(await lookup(winner,absentId),"2:true");
   assert.equal(await lookup(winner,otherId),"1:false");
+ });
+
+ await t.test("parameterized driver enforces scope, readiness, lock budget and request abort",async()=>{
+  const port=Number(process.env.SMI_FIXTURE_POSTGRES_PORT),password="fixture-driver-only";
+  await admin("ALTER ROLE smi_enrollment_service PASSWORD "+lit(password));
+  let ready=false;
+  const store=createEnrollmentStore({port,password,isReady:()=>ready,max:2});t.after(()=>store.close());
+  const scope={environment:env,account:"driver-fixture"};
+  const p=await proved(t),write={...scope,generation:p.generation,thumbprint:p.thumbprint,publicJwk:p.jwk,deadline:p.deadline};
+  await assert.rejects(store.register(write),{code:"unavailable"});
+  ready=true;
+  const record=await store.register(write);assert.ok(record.id);
+  assert.equal((await store.lookup(scope,record.id)).version,1);
+  assert.equal(await store.lookup({...scope,account:"driver-fixture' OR '1'='1"},record.id),null);
+  assert.equal(await store.lookup({...scope,account:"other"},record.id),null);
+  assert.equal((await store.reconcile(scope,p.generation,p.thumbprint)).id,record.id);
+  assert.equal(await store.register(write),null);
+  // Actual competing row lock. Hold it until after the adapter's lock timeout.
+  const lock=run("docker",["exec",container,"psql","-X","-U","postgres","-d","postgres","-v","ON_ERROR_STOP=1","-Atq","-c","BEGIN; SELECT id FROM enrollment.installations WHERE id="+lit(record.id)+" FOR UPDATE; SELECT pg_sleep(2); ROLLBACK"],{timeout:10000});
+  let held=false;
+  for(let i=0;i<30;i++){
+   if(Number(await admin("SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND query LIKE '%pg_sleep(2)%' AND wait_event='PgSleep'"))>0){held=true;break}
+   await delay(50);
+  }
+  try{
+   assert.equal(held,true);
+   const started=Date.now();await assert.rejects(store.revoke(scope,record.id,1,{deadline:Date.now()+1500}),{code:"outcome-unknown"});
+   assert.ok(Date.now()-started<1800);
+  }finally{await lock}
+  assert.equal((await store.lookup(scope,record.id)).version,1);
+  const abort=new AbortController();abort.abort();
+  await assert.rejects(store.revoke(scope,record.id,1,{signal:abort.signal}),{code:"unavailable"});
+  assert.equal(await store.revoke(scope,record.id,1),2);
+  assert.equal((await store.reconcile(scope,p.generation,p.thumbprint)).revoked,true);
+  ready=false;await assert.rejects(store.lookup(scope,record.id),{code:"unavailable"});
+  // A recovered database is disconnected, even if a caller erroneously
+  // supplies a true readiness callback. No actual recovery reopen here.
+  const recovered=createEnrollmentStore({port,password,database:"enrollment_recovery",isReady:()=>true});t.after(()=>recovered.close());
+  await assert.rejects(recovered.lookup(scope,record.id),{code:"unavailable"});
  });
 
 });
