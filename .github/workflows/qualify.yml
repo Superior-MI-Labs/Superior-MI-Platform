@@ -50,6 +50,8 @@ jobs:
         image: postgres:17
         env:
           POSTGRES_PASSWORD: fixture-only-not-a-secret
+        ports:
+          - 5432/tcp
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s
@@ -75,9 +77,15 @@ jobs:
           ref: 66bed4310abfcee9165fa6d817b5f24d78e9b1b7
           path: upstream-plugin
           persist-credentials: false
+      - name: Install and audit locked fixture driver
+        working-directory: experiments/persistence/driver
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit --omit=dev --audit-level=high
       - name: Qualify actual PostgreSQL transaction, recovery and enrollment storage
         run: node --test --test-concurrency=1 experiments/persistence/*.test.mjs
         env:
           SMI_FIXTURE_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          SMI_FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
           SMI_PLUGIN_ROOT: ${{ github.workspace }}/upstream-plugin
           SMI_EXTENSION_ROOT: ${{ github.workspace }}/upstream-extension
