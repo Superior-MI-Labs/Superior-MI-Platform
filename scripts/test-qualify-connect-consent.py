@@ -7,20 +7,24 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 def record(**patch):
-    return {"object": "authorized_connect_application", "oauth_resource": m.RESOURCE,
+    # Actual operator-observed field set: no resource or organization field.
+    return {"object": "authorized_connect_application", "id": "authorized_connect_app_fixture",
             "granted_scopes": ["openid"], "application": {
-                "id": "conn_app_fixture", "client_id": "client_fixture", "application_type": "oauth",
-                "uses_pkce": True, "redirect_uris": [{"uri": "https://" + "a"*32 + ".chromiumapp.org/oauth/companion"}]
+                "id": "conn_app_fixture", "client_id": m.STAGING_CLIENT, "application_type": "oauth",
+                "uses_pkce": True, "is_first_party": True, "redirect_uris": [{"uri": m.STAGING_CALLBACK}]
             }, **patch}
 
+def response(rows, after=None):
+    return {"object": "list", "data": rows, "list_metadata": {"after": after}}
+
 class Consent(unittest.TestCase):
-    def test_read_only_and_cancel(self):
+    def test_read_only_and_cancel_observed_schema(self):
         calls = []
         def req(method, path):
             calls.append((method, path))
-            return {"object": "list", "data": [record()], "list_metadata": {"after": None}}
-        self.assertIn("no change", m.run(req, "user_A", "user_B", "client_fixture"))
-        self.assertIn("Cancelled", m.run(req, "user_A", "user_B", "client_fixture", True))
+            return response([record()])
+        self.assertIn("resource unreported", m.run(req, "user_A", "user_B", m.STAGING_CLIENT))
+        self.assertIn("Cancelled", m.run(req, "user_A", "user_B", m.STAGING_CLIENT, True))
         self.assertTrue(all(method == "GET" and "/user_B/" in path for method, path in calls))
 
     def test_revoke_exact_secondary_only(self):
@@ -30,62 +34,44 @@ class Consent(unittest.TestCase):
             if method == "DELETE":
                 self.assertEqual(path, "/user_management/users/user_B/authorized_applications/conn_app_fixture")
                 return None
-            return {"object": "list", "data": [] if any(x[0] == "DELETE" for x in calls) else [record()], "list_metadata": {"after": None}}
-        self.assertIn("removed", m.run(req, "user_A", "user_B", "client_fixture", True, lambda: True))
+            return response([] if any(x[0] == "DELETE" for x in calls) else [record()])
+        self.assertIn("removed", m.run(req, "user_A", "user_B", m.STAGING_CLIENT, True, lambda: True))
         self.assertEqual([x[0] for x in calls], ["GET", "GET", "DELETE", "GET"])
 
-    def test_ambiguity_and_scope_refused(self):
+    def test_optional_fields_are_not_scope_evidence(self):
+        self.assertEqual(m.select_companion([record()], m.STAGING_CLIENT)[2], "missing")
+        self.assertIsNone(m.select_companion([record(oauth_resource=None)], m.STAGING_CLIENT)[2])
+        self.assertEqual(m.select_companion([record(oauth_resource=m.RESOURCE)], m.STAGING_CLIENT)[2], m.RESOURCE)
         for rows in ([], [record(), record()], [record(oauth_resource="https://wrong.test")],
-                     [record(granted_scopes=["openid", "profile"])], [record(org_id="org_fixture")]):
+                     [record(granted_scopes=["openid", "profile"])], [record(org_id="org_fixture")],
+                     [record(organization_id="org_fixture")]):
             with self.assertRaises(m.Refused):
-                m.select_companion(rows, "client_fixture")
-        with self.assertRaises(m.Refused):
-            m.run(lambda *_: self.fail("no request"), "user_A", "user_A", "client_fixture", True)
+                m.select_companion(rows, m.STAGING_CLIENT)
 
-    def test_explicit_null_is_client_wide_only(self):
-        null = record(oauth_resource=None)
-        missing = record()
-        del missing["oauth_resource"]
-        for row in (null, missing):
+    def test_exact_client_callback_and_first_party(self):
+        for patch in ({"client_id":"client_other"}, {"is_first_party":False}, {"uses_pkce":False},
+                      {"redirect_uris":[{"uri":"https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/oauth/companion"}]},
+                      {"redirect_uris":[]}, {"application_type":"m2m"}):
+            row = record()
+            row["application"].update(patch)
             with self.assertRaises(m.Refused):
-                m.select_companion([row], "client_fixture")
-        self.assertEqual(m.select_companion([null], "client_fixture", True)[1], None)
-        for row in (missing, record(oauth_resource="https://wrong.test"),
-                    record(oauth_resource=None, granted_scopes=["openid", "profile"]),
-                    record(oauth_resource=None, organization_id="org_fixture")):
+                m.select_companion([row], m.STAGING_CLIENT)
+        for a,b,c in (("user_A","user_A",m.STAGING_CLIENT),("user_A","user_B","client_other")):
             with self.assertRaises(m.Refused):
-                m.select_companion([row], "client_fixture", True)
-        calls = []
-        def req(method, path):
-            calls.append((method, path))
-            return {"object": "list", "data": [null], "list_metadata": {"after": None}}
-        self.assertIn("resource unreported", m.run(req, "user_A", "user_B", "client_fixture", allow_client_wide_null_resource=True))
-        self.assertEqual([c[0] for c in calls], ["GET"])
-        self.assertIn("Cancelled", m.run(req, "user_A", "user_B", "client_fixture", True, allow_client_wide_null_resource=True))
-        self.assertTrue(all(c[0] == "GET" for c in calls))
-
-    def test_null_selection_cannot_change_before_delete(self):
-        results = iter([{"object":"list","data":[record(oauth_resource=None)],"list_metadata":{"after":None}},
-                        {"object":"list","data":[record()],"list_metadata":{"after":None}}])
-        def req(method, path):
-            self.assertEqual(method, "GET")
-            return next(results)
-        with self.assertRaises(m.Refused):
-            m.run(req, "user_A", "user_B", "client_fixture", True, lambda: True, allow_client_wide_null_resource=True)
+                m.run(lambda *_: self.fail("no request"), a, b, c, True)
 
     def test_paginated_and_changed_selection(self):
-        results = iter([{"object":"list","data":[record()],"list_metadata":{"after":"cursor"}},
-                        {"object":"list","data":[record()],"list_metadata":{"after":None}}])
+        results = iter([response([record()], "cursor"), response([record()])])
         self.assertEqual(len(m.authorization_rows(lambda *_: next(results), "user_B")), 2)
         changed = record()
         changed["application"]["id"] = "conn_app_other"
-        results = iter([{"object":"list","data":[record()],"list_metadata":{"after":None}},
-                        {"object":"list","data":[changed],"list_metadata":{"after":None}}])
-        def req(method, path):
-            self.assertEqual(method, "GET")
-            return next(results)
-        with self.assertRaises(m.Refused):
-            m.run(req, "user_A", "user_B", "client_fixture", True, lambda: True)
+        for after in (changed, record(id="authorized_connect_app_other"), record(oauth_resource=m.RESOURCE)):
+            results = iter([response([record()]), response([after])])
+            def req(method, path):
+                self.assertEqual(method, "GET")
+                return next(results)
+            with self.assertRaises(m.Refused):
+                m.run(req, "user_A", "user_B", m.STAGING_CLIENT, True, lambda: True)
 
 if __name__ == "__main__":
     unittest.main()
