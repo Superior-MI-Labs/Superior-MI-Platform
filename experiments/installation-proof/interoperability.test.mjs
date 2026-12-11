@@ -69,9 +69,9 @@ test("mutated challenge after signing starts cannot change signed bytes or lifet
  assert.equal((await p.verify(await pending)).keyThumbprint,f.key.keyThumbprint);
 });
 
-import {createEnrollmentFixture} from "./enrollment-fixture.mjs";
+import {createEnrollmentFixture,beginEnrollmentAttempt} from "./enrollment-fixture.mjs";
 async function enrollment(t){
- let at=epoch,ctx={environment:"staging",account:"A",client:"extension",resource,consent:"consent-A",generation:"install-A",approval:"approval-A",approved:true,active:true,expiresAt:epoch+60000};
+ let at=epoch,ctx={environment:"staging",account:"A",client:"extension",resource,consent:"consent-A",context:"personal",generation:"install-A",approval:"approval-A",approved:true,active:true,expiresAt:epoch+60000};
  const key=await createInstallationKey({resource,now:()=>at});t.after(()=>key.close());
  const model=createEnrollmentFixture({current:()=>ctx,now:()=>at});
  return {model,key,patch:p=>{ctx={...ctx,...p}},advance:n=>at+=n,begin:()=>model.begin(key.publicJwk)};
@@ -84,7 +84,7 @@ test("enrollment requires live approval and exact proof, not a grant",async t=>{
  await assert.rejects(p.redeem(signed),/denied/i);
 });
 test("account, environment, consent, generation and approval changes invalidate pending enrollment",async t=>{
- for(const patch of [{account:"B"},{environment:"other"},{consent:"other"},{generation:"other"},{approval:"other"},{active:false},{approved:false}]){
+ for(const patch of [{account:"B"},{environment:"other"},{consent:"other"},{generation:"other"},{approval:"other"},{context:"org:other"},{active:false},{approved:false}]){
   const f=await enrollment(t),p=await f.begin(),signed=await f.key.prove(p.challenge,"enroll");f.patch(patch);await assert.rejects(p.redeem(signed),/denied/i);
  }
 });
@@ -109,6 +109,48 @@ test("credential expiry or storage unavailability denies enrollment and existing
  const f=await enrollment(t),p=await f.begin(),r=await p.redeem(await f.key.prove(p.challenge,"enroll"));
  const q=await f.begin(),signed=await f.key.prove(q.challenge,"enroll");f.advance(60000);await assert.rejects(q.redeem(signed),/denied/i);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);
  f.patch({expiresAt:epoch+120000});f.model.setAvailable(false);assert.equal(f.model.eligible(r.id,1,r.thumbprint),false);await assert.rejects(f.begin(),/denied/i);
+});
+
+
+test("async authority, cancellation and late commit result are separate boundaries",async t=>{
+ const key=await createInstallationKey({resource});t.after(()=>key.close());
+ let ctx={environment:"fixture",account:"A",client:"extension",resource,consent:"consent-A",context:"personal",generation:"install",approval:"approval-A",approved:true,active:true,expiresAt:Date.now()+60000};
+ let writes=0,release,entered,gate;
+ const make=()=>beginEnrollmentAttempt({current:async()=>({...ctx}),publicJwk:key.publicJwk,commit:async write=>{
+  writes++;entered?.();if(gate)await gate;
+  return {id:"fixture-id",...write,version:1,revoked:false};
+ }});
+ const before=await make(),signed=await key.prove(before.challenge,"enroll");
+ before.cancel();await assert.rejects(before.redeem(signed),{code:"denied"});assert.equal(writes,0);
+ const wrong=await make(),wrongSigned=await key.prove(wrong.challenge,"enroll");
+ ctx={...ctx,consent:"different"};await assert.rejects(wrong.redeem(wrongSigned),{code:"denied"});assert.equal(writes,0);
+ const after=await make(),afterSigned=await key.prove(after.challenge,"enroll");
+ gate=new Promise(r=>{release=r});const started=new Promise(r=>{entered=r});
+ const pending=after.redeem(afterSigned);const rejected=assert.rejects(pending,{code:"outcome-unknown"});
+ await started;after.cancel();release();await rejected;
+ assert.equal(writes,1);await assert.rejects(after.redeem(afterSigned),{code:"denied"});assert.equal(writes,1);
+});
+
+test("pending authority read cannot change selected key; receipt projection is bounded",async t=>{
+ const key=await createInstallationKey({resource}),other=await createInstallationKey({resource});t.after(()=>{key.close();other.close()});
+ const ctx={environment:"fixture",account:"A",client:"extension",resource,consent:"consent-A",context:"personal",generation:"install",approval:"approval-A",approved:true,active:true,expiresAt:Date.now()+60000};
+ const mutable={...key.publicJwk};
+ let resume;const gate=new Promise(r=>{resume=r});
+ const pending=beginEnrollmentAttempt({current:async()=>{await gate;return ctx},publicJwk:mutable,commit:write=>({id:"fixture-id",...write,version:1,revoked:false,internal:"not a receipt field"})});
+ Object.assign(mutable,other.publicJwk);resume();
+ const p=await pending;
+ await assert.rejects(other.prove(p.challenge,"enroll"),/denied/);
+ const r=await p.redeem(await key.prove(p.challenge,"enroll"));
+ assert.equal(r.thumbprint,key.keyThumbprint);assert.equal(Object.hasOwn(r,"internal"),false);assert.equal(Object.hasOwn(r,"deadline"),false);
+});
+
+test("an unavailable fresh authority prevents even a valid proof from reaching storage",async t=>{
+ const key=await createInstallationKey({resource});t.after(()=>key.close());
+ let checks=0,writes=0;
+ const context={environment:"fixture",account:"A",client:"extension",resource,consent:"consent-A",context:"personal",generation:"install",approval:"approval-A",approved:true,active:true,expiresAt:Date.now()+60000};
+ const p=await beginEnrollmentAttempt({publicJwk:key.publicJwk,current:async()=>{if(++checks>=4)throw Error("provider unavailable");return context},commit:()=>{writes++;throw Error("must not run")}});
+ await assert.rejects(p.redeem(await key.prove(p.challenge,"enroll")),{code:"denied"});
+ assert.equal(writes,0);
 });
 
 import {createConnectionFixture} from "./connection-fixture.mjs";
