@@ -196,4 +196,64 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   assert.equal(await lookup("fixture-A",record.id),"2:true");
  });
 
+ await t.test("actual stale enrollment restore stays isolated; missing post-backup tombstones prohibit reopening",async()=>{
+  // Source contains synthetic records only. This backup predates both a
+  // revocation of a present key and registration/removal of an absent key.
+  const present=await proved(t),presentId=await register(winner,present);
+  assert.ok(presentId);
+  await docker(["exec",container,"pg_dump","-U","postgres","-d","postgres","-Fc","-n","enrollment","-f","/tmp/smi-enrollment-before-revoke.dump"]);
+  assert.equal(await revoke(winner,presentId),"2");
+  const absent=await proved(t),absentId=await register(winner,absent);
+  assert.ok(absentId);assert.equal(await revoke(winner,absentId),"2");
+  const db="enrollment_recovery";
+  const restored=(user,statement)=>docker(["exec",container,"psql","-X","-U",user,"-d",db,"-v","ON_ERROR_STOP=1","-Atq","-c",statement]);
+  const recovered=statement=>restored("postgres",statement);
+  const recoveredService=statement=>restored("smi_enrollment_service",statement);
+  // Disable connections at database creation, then remove default CONNECT
+  // before temporarily enabling administrator-only restore connections.
+  await admin("CREATE DATABASE "+db+" OWNER smi_enrollment_owner ALLOW_CONNECTIONS false");
+  await admin("REVOKE ALL ON DATABASE "+db+" FROM PUBLIC,smi_enrollment_service; ALTER DATABASE "+db+" ALLOW_CONNECTIONS true");
+  assert.equal(await admin("SELECT has_database_privilege('smi_enrollment_service','"+db+"','CONNECT')"),"f");
+  await assert.rejects(recoveredService("SELECT 1"));
+  // Restore as the actual non-login owner, not a superuser SECURITY DEFINER
+  // function owner. Restore no ACL; do not regrant runtime access.
+  await docker(["exec",container,"pg_restore","-U","postgres","-d",db,"--role=smi_enrollment_owner","--no-owner","--no-privileges","--exit-on-error","/tmp/smi-enrollment-before-revoke.dump"]);
+  assert.equal(await recovered("SELECT version FROM enrollment.installations WHERE id="+lit(presentId)),"1");
+  assert.equal(await recovered("SELECT count(*) FROM enrollment.installations WHERE id="+lit(absentId)),"0");
+  assert.equal(await recovered("SELECT count(*) FROM enrollment.events WHERE installation_id="+lit(absentId)),"0");
+  assert.equal(await recovered("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='enrollment' AND p.prosecdef AND pg_get_userbyid(p.proowner)<>'smi_enrollment_owner'"),"0");
+  const recovery=await readFile(new URL("./enrollment-recovery.sql",import.meta.url),"utf8");
+  // Force real event-write failure. Invalidation is all-or-nothing; no
+  // recovery completion is reported and the service remains disconnected.
+  await recovered("ALTER TABLE enrollment.events ADD CONSTRAINT fixture_recovery_fail CHECK (kind<>'revoked') NOT VALID");
+  try{await assert.rejects(recovered(recovery));assert.equal(await recovered("SELECT version FROM enrollment.installations WHERE id="+lit(presentId)),"1")}
+  finally{await recovered("ALTER TABLE enrollment.events DROP CONSTRAINT fixture_recovery_fail")}
+  await assert.rejects(recoveredService("SELECT 1"));
+  await recovered(recovery);
+  assert.equal(await recovered("SELECT count(*) FROM enrollment.installations WHERE revoked_at IS NULL OR version<>2"),"0");
+  assert.equal(await recovered("SELECT version FROM enrollment.installations WHERE id="+lit(presentId)),"2");
+  assert.equal(await recovered("SELECT count(*) FROM enrollment.events WHERE installation_id="+lit(presentId)+" AND version=2 AND kind='revoked'"),"1");
+  const eventCount=await recovered("SELECT count(*) FROM enrollment.events");
+  await recovered(recovery);assert.equal(await recovered("SELECT count(*) FROM enrollment.events"),eventCount);
+  assert.equal(await recovered("SELECT count(*) FROM enrollment.installations WHERE thumbprint="+lit(present.thumbprint)),"1");
+  assert.equal(await recovered("SELECT count(*) FROM enrollment.installations WHERE thumbprint="+lit(absent.thumbprint)),"0");
+  // Even if CONNECT is accidentally granted, schema/function ACLs deny the
+  // runtime role. Never use this transient test as a reopen procedure.
+  await admin("GRANT CONNECT ON DATABASE "+db+" TO smi_enrollment_service");
+  try{
+   assert.equal(await recoveredService("SELECT current_user"),"smi_enrollment_service");
+   await assert.rejects(recoveredService("SELECT * FROM enrollment.lookup("+[env,winner,presentId].map(lit).join(",")+")"));
+   await assert.rejects(recoveredService("SELECT enrollment.revoke("+[env,winner,presentId].map(lit).join(",")+",1)"));
+   await assert.rejects(recoveredService("SELECT enrollment.register("+[env,winner,absent.generation,absent.thumbprint,JSON.stringify(absent.jwk)].map(lit).join(",")+","+(Date.now()+30000)+")"));
+  }finally{await admin("REVOKE CONNECT ON DATABASE "+db+" FROM smi_enrollment_service")}
+  await assert.rejects(recoveredService("SELECT 1"));
+  // Finally lock the restored database completely. The current source
+  // retained both tombstones; the stale dump did not. No automatic reopen.
+  await admin("ALTER DATABASE "+db+" ALLOW_CONNECTIONS false");
+  await assert.rejects(recovered("SELECT 1"));
+  assert.equal(await lookup(winner,presentId),"2:true");
+  assert.equal(await lookup(winner,absentId),"2:true");
+  assert.equal(await lookup(winner,otherId),"1:false");
+ });
+
 });
