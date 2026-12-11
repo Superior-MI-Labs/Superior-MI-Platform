@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Operator consent utility regression (no network or keys)
+        run: python3 scripts/test-qualify-connect-consent.py
       - name: Node version
         run: node --version
       - name: Install pinned existing JOSE dependency
