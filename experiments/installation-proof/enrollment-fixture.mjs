@@ -15,6 +15,8 @@ const valid=(c,at)=>c&&c.approved===true&&c.active===true&&c.context==="personal
 export async function beginEnrollmentAttempt({current,commit,publicJwk,now=Date.now}){
  const at=now();
  if(!Number.isSafeInteger(at)||typeof current!=="function"||typeof commit!=="function")throw deny();
+ // Snapshot before the first asynchronous authority read.
+ const jwk=Object.freeze({...publicJwk});
  let cancelled=false,used=false;
  async function read(){
   try{
@@ -24,7 +26,6 @@ export async function beginEnrollmentAttempt({current,commit,publicJwk,now=Date.
   }catch{throw deny()}
  }
  const initial=await read(),binding=Object.freeze(Object.fromEntries(fields.map(k=>[k,initial[k]])));
- const jwk=Object.freeze({...publicJwk});
  const proof=await createInstallationProofChallenge({resource:initial.resource,purpose:"enroll",publicJwk:jwk,authExpiresAt:initial.expiresAt,now});
  let deadline=proof.challenge.expiresAt;
  async function live(){
@@ -55,7 +56,7 @@ export async function beginEnrollmentAttempt({current,commit,publicJwk,now=Date.
     if(!record||typeof record.id!=="string"||!record.id||record.environment!==write.environment||record.account!==write.account||record.generation!==write.generation||record.thumbprint!==write.thumbprint||record.version!==1||record.revoked!==false)throw unknown();
     await live();
    }catch{throw unknown()}
-   return Object.freeze({...record,publicJwk:jwk});
+   return Object.freeze({id:record.id,environment:write.environment,account:write.account,generation:write.generation,thumbprint:write.thumbprint,publicJwk:jwk,version:1,revoked:false});
   }finally{proof.revoke()}
  }});
 }

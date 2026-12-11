@@ -131,6 +131,19 @@ test("async authority, cancellation and late commit result are separate boundari
  assert.equal(writes,1);await assert.rejects(after.redeem(afterSigned),{code:"denied"});assert.equal(writes,1);
 });
 
+test("pending authority read cannot change selected key; receipt projection is bounded",async t=>{
+ const key=await createInstallationKey({resource}),other=await createInstallationKey({resource});t.after(()=>{key.close();other.close()});
+ const ctx={environment:"fixture",account:"A",client:"extension",resource,consent:"consent-A",context:"personal",generation:"install",approval:"approval-A",approved:true,active:true,expiresAt:Date.now()+60000};
+ const mutable={...key.publicJwk};
+ let resume;const gate=new Promise(r=>{resume=r});
+ const pending=beginEnrollmentAttempt({current:async()=>{await gate;return ctx},publicJwk:mutable,commit:write=>({id:"fixture-id",...write,version:1,revoked:false,internal:"not a receipt field"})});
+ Object.assign(mutable,other.publicJwk);resume();
+ const p=await pending;
+ await assert.rejects(other.prove(p.challenge,"enroll"),/denied/);
+ const r=await p.redeem(await key.prove(p.challenge,"enroll"));
+ assert.equal(r.thumbprint,key.keyThumbprint);assert.equal(Object.hasOwn(r,"internal"),false);assert.equal(Object.hasOwn(r,"deadline"),false);
+});
+
 test("an unavailable fresh authority prevents even a valid proof from reaching storage",async t=>{
  const key=await createInstallationKey({resource});t.after(()=>key.close());
  let checks=0,writes=0;

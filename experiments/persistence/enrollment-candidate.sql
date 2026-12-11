@@ -56,6 +56,9 @@ BEGIN
    RAISE EXCEPTION 'Enrollment deadline elapsed';
  END IF;
  INSERT INTO enrollment.events(installation_id,version,kind) VALUES (inserted,1,'registered');
+ IF p_deadline_ms <= floor(extract(epoch FROM clock_timestamp())*1000)::bigint THEN
+   RAISE EXCEPTION 'Enrollment deadline elapsed';
+ END IF;
  RETURN inserted;
 END
 $fn$;
