@@ -76,7 +76,7 @@ def authorization_rows(request, user):
         seen.add(cursor)
     raise Refused("Authorization list exceeds safe inspection limit.")
 
-def select_companion(rows, client):
+def select_companion(rows, client, allow_client_wide_null_resource=False):
     require(client, r"client_[A-Za-z0-9]{1,128}")
     matching = []
     for row in rows:
@@ -90,26 +90,35 @@ def select_companion(rows, client):
     app = row["application"]
     # A provider disconnect is user/client-wide, not a single-device action.
     # Refuse if visible records indicate a broader resource/scope.
-    if row.get("oauth_resource") != RESOURCE or row.get("granted_scopes") != ["openid"] or row.get("organization_id") is not None or row.get("org_id") is not None:
+    # Live provider list returned an explicit null despite an audience-verified
+    # companion token. Null is NOT evidence of resource binding. The documented
+    # delete operation is user/client-wide regardless of the listed resource.
+    resource = row.get("oauth_resource")
+    if "oauth_resource" not in row or (resource != RESOURCE and not (
+        resource is None and allow_client_wide_null_resource is True
+    )) or row.get("granted_scopes") != ["openid"] or row.get("organization_id") is not None or row.get("org_id") is not None:
         raise Refused("Unexpected resource, organization or scopes; no deletion.")
     redirects = app.get("redirect_uris")
     if app.get("application_type") != "oauth" or app.get("uses_pkce") is not True or not isinstance(redirects, list) or len(redirects) != 1 or not isinstance(redirects[0], dict):
         raise Refused("Unexpected companion application metadata.")
     require(redirects[0].get("uri"), r"https://[a-p]{32}\.chromiumapp\.org/oauth/companion")
-    return require(app.get("id"), r"(?:conn_app|app)_[A-Za-z0-9]{1,128}")
+    return (require(app.get("id"), r"(?:conn_app|app)_[A-Za-z0-9]{1,128}"), resource, redirects[0]["uri"])
 
-def run(request, primary, secondary, client, revoke=False, confirm=lambda: False):
+def run(request, primary, secondary, client, revoke=False, confirm=lambda: False, allow_client_wide_null_resource=False):
     require(primary, r"user_[A-Za-z0-9]{1,128}")
     require(secondary, r"user_[A-Za-z0-9]{1,128}")
     if primary == secondary:
         raise Refused("Primary and secondary must be distinct.")
-    app = select_companion(authorization_rows(request, secondary), client)
+    selection = select_companion(authorization_rows(request, secondary), client, allow_client_wide_null_resource)
+    app, resource, _ = selection
     if not revoke:
+        if resource is None:
+            return "PASS: exact secondary client authorization found; resource unreported; client-wide test only; no change."
         return "PASS: exact secondary companion authorization found; no change."
     if not confirm():
         return "Cancelled; no change."
     # Re-read the exact selection before issuing the single authorized deletion.
-    if select_companion(authorization_rows(request, secondary), client) != app:
+    if select_companion(authorization_rows(request, secondary), client, allow_client_wide_null_resource) != selection:
         raise Refused("Authorization changed; no deletion.")
     path = "/user_management/users/" + secondary + "/authorized_applications/" + app
     request("DELETE", path)
@@ -121,6 +130,7 @@ def run(request, primary, secondary, client, revoke=False, confirm=lambda: False
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revoke", action="store_true", help="Enable one separately confirmed secondary companion disconnect.")
+    parser.add_argument("--allow-client-wide-null-resource", action="store_true", help="Explicitly permit a listed null resource for this user/client-wide test; never accept a missing or different resource.")
     args = parser.parse_args()
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         print("Refused: interactive local terminal required.", file=sys.stderr)
@@ -133,9 +143,11 @@ def main():
         key = getpass.getpass("Temporary staging WorkOS API key (hidden): ")
         if not re.fullmatch(r"sk_[A-Za-z0-9_-]{16,512}", key):
             raise Refused("Invalid API key format.")
+        if args.allow_client_wide_null_resource:
+            print("Null resource is not verified resource binding. Test is user/client-wide only; unrelated clients and users must remain untouched.")
         result = run(transport(key), a, b, client, args.revoke, lambda: input(
-            "This disconnects ALL consent for this SECONDARY user and extension client. Type REVOKE SECONDARY COMPANION: "
-        ) == "REVOKE SECONDARY COMPANION")
+            "This disconnects ALL consent for this SECONDARY user and extension client across resources and organizations. Type REVOKE SECONDARY COMPANION: "
+        ) == "REVOKE SECONDARY COMPANION", allow_client_wide_null_resource=args.allow_client_wide_null_resource)
         print(result)
         return 0
     except (Refused, EOFError, KeyboardInterrupt) as exc:

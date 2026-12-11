@@ -42,6 +42,37 @@ class Consent(unittest.TestCase):
         with self.assertRaises(m.Refused):
             m.run(lambda *_: self.fail("no request"), "user_A", "user_A", "client_fixture", True)
 
+    def test_explicit_null_is_client_wide_only(self):
+        null = record(oauth_resource=None)
+        missing = record()
+        del missing["oauth_resource"]
+        for row in (null, missing):
+            with self.assertRaises(m.Refused):
+                m.select_companion([row], "client_fixture")
+        self.assertEqual(m.select_companion([null], "client_fixture", True)[1], None)
+        for row in (missing, record(oauth_resource="https://wrong.test"),
+                    record(oauth_resource=None, granted_scopes=["openid", "profile"]),
+                    record(oauth_resource=None, organization_id="org_fixture")):
+            with self.assertRaises(m.Refused):
+                m.select_companion([row], "client_fixture", True)
+        calls = []
+        def req(method, path):
+            calls.append((method, path))
+            return {"object": "list", "data": [null], "list_metadata": {"after": None}}
+        self.assertIn("resource unreported", m.run(req, "user_A", "user_B", "client_fixture", allow_client_wide_null_resource=True))
+        self.assertEqual([c[0] for c in calls], ["GET"])
+        self.assertIn("Cancelled", m.run(req, "user_A", "user_B", "client_fixture", True, allow_client_wide_null_resource=True))
+        self.assertTrue(all(c[0] == "GET" for c in calls))
+
+    def test_null_selection_cannot_change_before_delete(self):
+        results = iter([{"object":"list","data":[record(oauth_resource=None)],"list_metadata":{"after":None}},
+                        {"object":"list","data":[record()],"list_metadata":{"after":None}}])
+        def req(method, path):
+            self.assertEqual(method, "GET")
+            return next(results)
+        with self.assertRaises(m.Refused):
+            m.run(req, "user_A", "user_B", "client_fixture", True, lambda: True, allow_client_wide_null_resource=True)
+
     def test_paginated_and_changed_selection(self):
         results = iter([{"object":"list","data":[record()],"list_metadata":{"after":"cursor"}},
                         {"object":"list","data":[record()],"list_metadata":{"after":None}}])
