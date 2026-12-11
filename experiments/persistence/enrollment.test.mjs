@@ -10,6 +10,7 @@ import {createHash,randomUUID} from "node:crypto";
 import {join,isAbsolute} from "node:path";
 import {pathToFileURL} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
+import {createServer} from "node:net";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 import {beginFixtureAttempt as beginEnrollmentAttempt} from "../installation-proof/enrollment-fixture.mjs";
 import {createPendingEnrollments} from "../installation-proof/pending-enrollments.mjs";
@@ -39,6 +40,21 @@ const register=(account,p,patch={})=>{
 };
 const lookup=(account,id,environment=env)=>service("SELECT version || ':' || revoked FROM enrollment.lookup("+[environment,account,id].map(lit).join(",")+")");
 const revoke=(account,id,version=1,environment=env)=>service("SELECT enrollment.revoke("+[environment,account,id].map(lit).join(",")+","+version+")");
+// Discover the current mapping of this disposable database after restart.
+const fixturePassword="fixture-driver-only";
+async function fixturePort(){
+ const mapped=await docker(["port",container,"5432/tcp"]);
+ const ipv4=mapped.split("\n").find(line=>/^0\.0\.0\.0:\d+$/.test(line.trim()));
+ assert.ok(ipv4,"current fixture port mapping unavailable");
+ return Number(ipv4.trim().split(":").pop());
+}
+async function fixtureStore(t,options={}){
+ const port=await fixturePort();
+ await admin("ALTER ROLE smi_enrollment_service PASSWORD "+lit(fixturePassword));
+ const store=createEnrollmentStore({port,password:fixturePassword,isReady:()=>true,...options});
+ t.after(()=>store.close());
+ return store;
+}
 async function proved(t){
  const key=await createInstallationKey({resource});t.after(()=>key.close());
  const proof=await createInstallationProofChallenge({resource,purpose:"enroll",publicJwk:key.publicJwk,authExpiresAt:Date.now()+60000});
@@ -110,21 +126,22 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
  await t.test("actual storage commit through shared one-use attempt; lost reply reconciles without replay",async()=>{
   const key=await createInstallationKey({resource});t.after(()=>key.close());
   const ctx={environment:env,account:winner,client:"fixture-extension",resource,consent:"fixture-consent",context:"personal",generation:randomUUID(),approval:"fixture-approval",approved:true,active:true,expiresAt:Date.now()+60000};
+  const store=await fixtureStore(t);
   let calls=0;
-  const p=await beginEnrollmentAttempt({current:async()=>({...ctx}),publicJwk:key.publicJwk,commit:async write=>{
+  const p=await beginEnrollmentAttempt({current:async()=>({...ctx}),publicJwk:key.publicJwk,commit:async(write,options)=>{
    calls++;
-   const id=await register(write.account,{generation:write.generation,thumbprint:write.thumbprint,jwk:write.publicJwk,deadline:write.deadline},{environment:write.environment});
-   assert.ok(id);throw Error("simulated lost response after real durable commit");
+   const record=await store.register(write,options);
+   assert.ok(record?.id);throw Error("simulated lost response after real durable commit");
   }});
   const signed=await key.prove(p.challenge,"enroll");
   await assert.rejects(p.redeem(signed),{code:"outcome-unknown"});
   await assert.rejects(p.redeem(signed),{code:"denied"});assert.equal(calls,1);
-  const binding=(account,generation=ctx.generation,thumbprint=key.keyThumbprint)=>service("SELECT id || ':' || version || ':' || revoked FROM enrollment.lookup_binding("+[env,account,generation,thumbprint].map(lit).join(",")+")");
-  const record=await binding(winner);assert.match(record,/^[a-f0-9-]{36}:1:false$/);
-  assert.equal(await binding(winner==="fixture-A"?"fixture-B":"fixture-A"),"");
-  assert.equal(await binding(winner,randomUUID()),"");
-  const id=record.split(":")[0];assert.equal(await revoke(winner,id),"2");
-  assert.equal(await binding(winner),id+":2:true");
+  const binding=(account,generation=ctx.generation,thumbprint=key.keyThumbprint)=>store.reconcile({environment:env,account},generation,thumbprint);
+  const record=await binding(winner);assert.equal(record.version,1);assert.equal(record.revoked,false);
+  assert.equal(await binding(winner==="fixture-A"?"fixture-B":"fixture-A"),null);
+  assert.equal(await binding(winner,randomUUID()),null);
+  assert.equal(await store.revoke({environment:env,account:winner},record.id,1),2);
+  assert.deepEqual(await binding(winner),{id:record.id,version:2,revoked:true});
  });
 
  await t.test("real gateway verifier, actual signer and PostgreSQL commit share a fresh trusted account boundary",async()=>{
@@ -157,15 +174,15 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
    if(actor.organization!==undefined||a?.approved!==true||a.account!==actor.subject||a.generation!==generation||a.thumbprint!==key.keyThumbprint)throw Error("approval denied");
    return {environment:env,account:actor.subject,client:actor.clientId,resource:actor.audience,consent:actor.consentId,context:"personal",generation:a.generation,approval:a.id,approved:true,active:true,expiresAt:actor.expiresAt};
   }}
+  const store=await fixtureStore(t);
   const pending=createPendingEnrollments();t.after(()=>pending.shutdown());
   const scope={environment:env,account:"fixture-A",generation};
   const begin=async()=>{
    const challenge=await pending.begin({scope,current:currentFor(token),publicJwk:key.publicJwk});
-   return {challenge,redeem:signed=>pending.redeem({scope,attemptId:challenge.challengeId,signed,current:currentFor(token),commit:async write=>{
+   return {challenge,redeem:signed=>pending.redeem({scope,attemptId:challenge.challengeId,signed,current:currentFor(token),commit:async(write,options)=>{
    commits++;
    assert.deepEqual(Object.keys(write).sort(),["account","deadline","environment","generation","publicJwk","thumbprint"]);
-   const id=await register(write.account,{generation:write.generation,thumbprint:write.thumbprint,jwk:write.publicJwk,deadline:write.deadline},{environment:write.environment});
-   return id?{id,...write,version:1,revoked:false}:null;
+   return store.register(write,options);
   }})};
   };
   const initial=await admin("SELECT count(*) FROM enrollment.installations");
@@ -194,11 +211,11 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   const before=checks,p=await begin(),signed=await key.prove(p.challenge,"enroll"),record=await p.redeem(signed);
   assert.equal(checks-before,5);assert.equal(commits,1);assert.equal(pending.pendingCount(),0);
   assert.equal(record.account,"fixture-A");assert.equal(record.thumbprint,key.keyThumbprint);
-  assert.equal(await lookup("fixture-A",record.id),"1:false");
-  assert.equal(await lookup("fixture-B",record.id),"");
+  assert.equal((await store.lookup(scope,record.id)).revoked,false);
+  assert.equal(await store.lookup({...scope,account:"fixture-B"},record.id),null);
   await assert.rejects(p.redeem(signed),{code:"denied"});
-  assert.equal(await revoke("fixture-A",record.id),"2");
-  assert.equal(await lookup("fixture-A",record.id),"2:true");
+  assert.equal(await store.revoke(scope,record.id,1),2);
+  assert.equal((await store.lookup(scope,record.id)).revoked,true);
  });
 
  await t.test("actual stale enrollment restore stays isolated; missing post-backup tombstones prohibit reopening",async()=>{
@@ -262,15 +279,9 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
  });
 
  await t.test("parameterized driver enforces scope, readiness, lock budget and request abort",async()=>{
-  // Docker may assign a new ephemeral host port on stop/start. Read the
-  // current mapping of the same CI-owned container after the restart.
-  const mapped=await docker(["port",container,"5432/tcp"]);
-  const ipv4=mapped.split("\n").find(line=>/^0\.0\.0\.0:\d+$/.test(line.trim()));
-  assert.ok(ipv4,"current fixture port mapping unavailable");
-  const port=Number(ipv4.trim().split(":").pop()),password="fixture-driver-only";
-  await admin("ALTER ROLE smi_enrollment_service PASSWORD "+lit(password));
+  const port=await fixturePort(),password=fixturePassword;
   let ready=false;
-  const store=createEnrollmentStore({port,password,isReady:()=>ready,max:2});t.after(()=>store.close());
+  const store=await fixtureStore(t,{isReady:()=>ready,max:2});
   const scope={environment:env,account:"driver-fixture"};
   const p=await proved(t),write={...scope,generation:p.generation,thumbprint:p.thumbprint,publicJwk:p.jwk,deadline:p.deadline};
   await assert.rejects(store.register(write),{code:"unavailable"});
@@ -303,6 +314,61 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   // supplies a true readiness callback. No actual recovery reopen here.
   const recovered=createEnrollmentStore({port,password,database:"enrollment_recovery",isReady:()=>true});t.after(()=>recovered.close());
   await assert.rejects(recovered.lookup(scope,record.id),{code:"unavailable"});
+ });
+
+ await t.test("actual submitted query abort denies result and overload does not queue hidden work",async t=>{
+  const store=await fixtureStore(t,{max:1});
+  const scope={environment:env,account:"abort-fixture"};
+  const p=await proved(t),record=await store.register({...scope,generation:p.generation,thumbprint:p.thumbprint,publicJwk:p.jwk,deadline:p.deadline});
+  assert.ok(record.id);
+  const lock=run("docker",["exec",container,"psql","-X","-U","postgres","-d","postgres","-v","ON_ERROR_STOP=1","-Atq","-c","BEGIN; SELECT id FROM enrollment.installations WHERE id="+lit(record.id)+" FOR UPDATE; SELECT pg_sleep(2); ROLLBACK"],{timeout:10000});
+  const lockSettled=lock.then(()=>true,()=>false);
+  const abort=new AbortController();
+  try{
+   let held=false;
+   for(let i=0;i<30;i++){
+    if(Number(await admin("SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND query LIKE '%pg_sleep(2)%' AND wait_event='PgSleep'"))>0){held=true;break}
+    await delay(25);
+   }
+   assert.equal(held,true);
+   const operation=store.revoke(scope,record.id,1,{signal:abort.signal,deadline:Date.now()+1500});
+   const rejected=assert.rejects(operation,{code:"outcome-unknown",stage:"submitted"});
+   await assert.rejects(store.lookup(scope,record.id),{code:"unavailable"});
+   let submitted=false;
+   for(let i=0;i<10;i++){
+    const count=await admin("SELECT count(*) FROM pg_stat_activity WHERE application_name='smi-enrollment-fixture' AND wait_event_type='Lock' AND query LIKE 'SELECT enrollment.revoke(%'");
+    if(Number(count)>0){submitted=true;break}
+    await delay(10);
+   }
+   abort.abort();
+   await rejected;
+   assert.equal(submitted,true,"observe real submitted write before abort");
+  }finally{abort.abort();assert.equal(await lockSettled,true)}
+  // Cancellation is not a rollback receipt. Independently reconcile state.
+  const actual=await store.reconcile(scope,p.generation,p.thumbprint);
+  assert.equal(actual.id,record.id);
+  assert.equal(actual.version,1);
+  assert.equal(actual.revoked,false);
+  assert.equal(await store.revoke(scope,record.id,1),2);
+  assert.equal((await store.lookup(scope,record.id)).revoked,true);
+ });
+
+ await t.test("stalled TCP handshake is bounded and closes the failed client",async()=>{
+  const sockets=new Set();
+  const server=createServer(socket=>{sockets.add(socket);socket.on("error",()=>{});socket.on("close",()=>sockets.delete(socket));socket.resume()});
+  await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve)});
+  const store=createEnrollmentStore({port:server.address().port,password:fixturePassword,isReady:()=>true,max:1});
+  try{
+   const started=Date.now();
+   await assert.rejects(store.lookup({environment:env,account:"stall-fixture"},randomUUID()),{code:"unavailable",stage:"connect"});
+   assert.ok(Date.now()-started<2500,"connection deadline");
+   for(let i=0;i<20&&sockets.size;i++)await delay(25);
+   assert.equal(sockets.size,0);
+  }finally{
+   await store.close();
+   for(const socket of sockets)socket.destroy();
+   await new Promise(resolve=>server.close(resolve));
+  }
  });
 
 });
