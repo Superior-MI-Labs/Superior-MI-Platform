@@ -12,6 +12,7 @@ import {pathToFileURL} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
 import {beginEnrollmentAttempt} from "../installation-proof/enrollment-fixture.mjs";
+import {createPendingEnrollments} from "../installation-proof/pending-enrollments.mjs";
 import {generateKeyPair,SignJWT,exportJWK,createLocalJWKSet,decodeJwt} from "jose";
 const run=promisify(execFile), container=process.env.SMI_FIXTURE_POSTGRES_CONTAINER,root=process.env.SMI_EXTENSION_ROOT;
 assert.match(container??"",/^[a-f0-9]{12,64}$/);
@@ -155,7 +156,8 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
    if(actor.organization!==undefined||a?.approved!==true||a.account!==actor.subject||a.generation!==generation||a.thumbprint!==key.keyThumbprint)throw Error("approval denied");
    return {environment:env,account:actor.subject,client:actor.clientId,resource:actor.audience,consent:actor.consentId,context:"personal",generation:a.generation,approval:a.id,approved:true,active:true,expiresAt:actor.expiresAt};
   }
-  const begin=()=>beginEnrollmentAttempt({current,publicJwk:key.publicJwk,commit:async write=>{
+  const pending=createPendingEnrollments();t.after(()=>pending.shutdown());
+  const begin=()=>pending.begin({scope:{environment:env,account:"fixture-A",generation},current,publicJwk:key.publicJwk,commit:async write=>{
    commits++;
    assert.deepEqual(Object.keys(write).sort(),["account","deadline","environment","generation","publicJwk","thumbprint"]);
    const id=await register(write.account,{generation:write.generation,thumbprint:write.thumbprint,jwk:write.publicJwk,deadline:write.deadline},{environment:write.environment});
@@ -185,7 +187,7 @@ test("actual proof-derived enrollment storage with scoped transactional operatio
   assert.equal(await admin("SELECT count(*) FROM enrollment.installations"),initial);
   token=tokenA;active=true;unavailable=false;approval={account:"fixture-A",generation,thumbprint:key.keyThumbprint,id:"fixture-approval",approved:true};
   const before=checks,p=await begin(),signed=await key.prove(p.challenge,"enroll"),record=await p.redeem(signed);
-  assert.equal(checks-before,5);assert.equal(commits,1);
+  assert.equal(checks-before,5);assert.equal(commits,1);assert.equal(pending.pendingCount(),0);
   assert.equal(record.account,"fixture-A");assert.equal(record.thumbprint,key.keyThumbprint);
   assert.equal(await lookup("fixture-A",record.id),"1:false");
   assert.equal(await lookup("fixture-B",record.id),"");

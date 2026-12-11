@@ -225,3 +225,67 @@ test("revoked device or consent change after readiness denies dispatch and close
   change(f);await assert.rejects(c.echo("must not dispatch"),{code:"denied"});assert.equal(f.requests(),0);assert.equal(c.activeCount(),0);
  }
 });
+
+import {createPendingEnrollments} from "./pending-enrollments.mjs";
+import {randomUUID} from "node:crypto";
+function deferredEnrollment(){let resolve;const promise=new Promise(r=>{resolve=r});return {promise,resolve}}
+async function pendingFixture(t,{limit=2,perAccount=1,ttlMs=30000}={}){
+ let at=epoch;
+ const now=()=>at,ledger=createPendingEnrollments({now,limit,perAccount,ttlMs});
+ t.after(()=>ledger.shutdown());
+ const key=await createInstallationKey({resource,now});t.after(()=>key.close());
+ let calls=0;
+ const scope=(account="A",generation=randomUUID(),environment="fixture")=>({environment,account,generation});
+ function begin(s,patch={}){
+  return ledger.begin({scope:s,publicJwk:key.publicJwk,current:async()=>({...s,client:"extension",resource,consent:"consent",context:"personal",approval:"approval",approved:true,active:true,expiresAt:epoch+60000}),commit:async write=>{calls++;return {id:randomUUID(),...write,version:1,revoked:false}},...patch});
+ }
+ return {ledger,key,scope,begin,now,advance:n=>at+=n,calls:()=>calls};
+}
+test("reserve before async verification; global, per-account and installation work limits",async t=>{
+ const f=await pendingFixture(t),a=f.scope(),b=f.scope("B"),gate=deferredEnrollment(),entered=deferredEnrollment();
+ const pending=f.begin(a,{current:async()=>{entered.resolve();await gate.promise;throw Error("unavailable")}});
+ const rejected=assert.rejects(pending,{code:"denied"});await entered.promise;
+ assert.equal(f.ledger.pendingCount(),1);
+ await assert.rejects(f.begin({...a,account:"B"}),{code:"busy"});
+ await assert.rejects(f.begin(f.scope()),{code:"quota"});
+ const ready=await f.begin(b);assert.equal(f.ledger.pendingCount(),2);
+ await assert.rejects(f.begin(f.scope("C")),{code:"quota"});
+ assert.equal(f.ledger.cancelAccount({environment:a.environment,account:a.account}),1);
+ assert.equal(f.ledger.pendingCount(),2); // Cancelled but dependency unresolved.
+ ready.cancel();assert.equal(f.ledger.pendingCount(),1);
+ gate.resolve();await rejected;assert.equal(f.ledger.pendingCount(),0);assert.equal(f.calls(),0);
+});
+test("one-use attempt, exact scoped cancellation, expiry and terminal shutdown",async t=>{
+ const f=await pendingFixture(t),a=f.scope(),b=f.scope("B"),pa=await f.begin(a),pb=await f.begin(b);
+ const signed=await f.key.prove(pb.challenge,"enroll");
+ assert.equal(f.ledger.cancelAccount({environment:"other",account:"A"}),0);
+ assert.equal(f.ledger.cancelAccount(a),1);assert.equal(f.ledger.pendingCount(),1);
+ await assert.rejects(pa.redeem("invalid"),{code:"denied"});
+ const attempts=await Promise.allSettled([pb.redeem(signed),pb.redeem(signed)]);
+ assert.equal(attempts.filter(r=>r.status==="fulfilled").length,1);assert.equal(f.calls(),1);
+ assert.equal(f.ledger.pendingCount(),0);
+ const expired=await f.begin(a);f.advance(30000);assert.equal(f.ledger.pendingCount(),0);
+ await assert.rejects(expired.redeem("invalid"),{code:"denied"});
+ const next=await f.begin(a);f.ledger.shutdown();
+ assert.equal(f.ledger.pendingCount(),0);await assert.rejects(next.redeem("invalid"),{code:"denied"});
+ await assert.rejects(f.begin(b),{code:"denied"});
+});
+test("creation lifetime starts at reservation; clock regression closes the owner",async t=>{
+ const f=await pendingFixture(t,{ttlMs:5000}),a=f.scope(),gate=deferredEnrollment(),entered=deferredEnrollment();
+ const pending=f.begin(a,{current:async()=>{entered.resolve();await gate.promise;return {...a,client:"extension",resource,consent:"c",context:"personal",approval:"a",approved:true,active:true,expiresAt:epoch+60000}}});
+ const rejected=assert.rejects(pending,{code:"denied"});await entered.promise;f.advance(5000);
+ assert.equal(f.ledger.pendingCount(),1);
+ gate.resolve();await rejected;assert.equal(f.ledger.pendingCount(),0);
+ const ready=await f.begin(a);f.advance(-1);assert.equal(f.ledger.pendingCount(),0);
+ await assert.rejects(ready.redeem("invalid"),{code:"denied"});await assert.rejects(f.begin(a),{code:"denied"});
+});
+test("wrong fresh account denies creation; cancellation during commit remains unknown, retains quota",async t=>{
+ const f=await pendingFixture(t),a=f.scope(),gate=deferredEnrollment(),entered=deferredEnrollment();let writes=0;
+ await assert.rejects(f.begin(a,{current:async()=>({...a,account:"B"})}),{code:"denied"});assert.equal(f.ledger.pendingCount(),0);
+ const p=await f.begin(a,{commit:async write=>{writes++;entered.resolve();await gate.promise;return {id:randomUUID(),...write,version:1,revoked:false}}});
+ const pending=p.redeem(await f.key.prove(p.challenge,"enroll")),rejected=assert.rejects(pending,{code:"outcome-unknown"});
+ await entered.promise;p.cancel();
+ assert.equal(f.ledger.pendingCount(),1);await assert.rejects(f.begin(a),{code:"busy"});
+ gate.resolve();await rejected;assert.equal(f.ledger.pendingCount(),0);assert.equal(writes,1);
+ await assert.rejects(p.redeem("invalid"),{code:"denied"});
+});
