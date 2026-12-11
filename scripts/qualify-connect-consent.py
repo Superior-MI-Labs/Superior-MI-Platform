@@ -100,9 +100,17 @@ def select_companion(rows, client):
     redirects = app.get("redirect_uris")
     if app.get("application_type") != "oauth" or app.get("uses_pkce") is not True or app.get("is_first_party") is not True or not isinstance(redirects, list) or len(redirects) != 1 or not isinstance(redirects[0], dict) or redirects[0].get("uri") != STAGING_CALLBACK:
         raise Refused("Unexpected staging companion application metadata.")
-    return (require(app.get("id"), r"(?:conn_app|app)_[A-Za-z0-9]{1,128}"),
-            require(row.get("id"), r"authorized_connect_app_[A-Za-z0-9]{1,128}"),
-            "missing" if "oauth_resource" not in row else resource)
+    # Only the nested application identifier enters the provider URL.
+    # Treat provider identifiers as opaque; never infer an ID type from an
+    # illustrative prefix. Require a path-safe application ID and a bounded
+    # nonempty record ID for the pre-delete equality check.
+    app_id = app.get("id")
+    if not isinstance(app_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", app_id):
+        raise Refused("Invalid application path identifier; no deletion.")
+    record_id = row.get("id")
+    if not isinstance(record_id, str) or not (1 <= len(record_id) <= 512) or not record_id.isprintable() or not record_id.strip():
+        raise Refused("Invalid authorization record identifier; no deletion.")
+    return (app_id, record_id, "missing" if "oauth_resource" not in row else resource)
 
 def run(request, primary, secondary, client, revoke=False, confirm=lambda: False):
     require(primary, r"user_[A-Za-z0-9]{1,128}")

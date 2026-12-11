@@ -60,6 +60,20 @@ class Consent(unittest.TestCase):
             with self.assertRaises(m.Refused):
                 m.run(lambda *_: self.fail("no request"), a, b, c, True)
 
+    def test_provider_identifiers_are_opaque(self):
+        row = record(id="opaque-record-id:fixture")
+        row["application"]["id"] = "app_fixture-with-hyphen"
+        self.assertEqual(m.select_companion([row], m.STAGING_CLIENT)[:2],
+                         ("app_fixture-with-hyphen", "opaque-record-id:fixture"))
+        for bad in ("", None, "../other", "app/other", "app%2Fother", "app?other", "x"*257):
+            row = record()
+            row["application"]["id"] = bad
+            with self.assertRaisesRegex(m.Refused, "application path identifier"):
+                m.select_companion([row], m.STAGING_CLIENT)
+        for bad in ("", None, " ", "\n", "x"*513):
+            with self.assertRaisesRegex(m.Refused, "authorization record identifier"):
+                m.select_companion([record(id=bad)], m.STAGING_CLIENT)
+
     def test_paginated_and_changed_selection(self):
         results = iter([response([record()], "cursor"), response([record()])])
         self.assertEqual(len(m.authorization_rows(lambda *_: next(results), "user_B")), 2)
