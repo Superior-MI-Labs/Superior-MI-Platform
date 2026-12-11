@@ -59,7 +59,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Qualify actual PostgreSQL transaction and restart behavior
-        run: node --test experiments/persistence/postgres.test.mjs
+      - name: Install pinned existing JOSE dependency
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check out reviewed extension signer candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Superior-MI-Labs/Browser-Extension
+          ref: 9fd8c1042697f6645cdc44f6ecfa2284c1fbfc74
+          path: upstream-extension
+          persist-credentials: false
+      - name: Qualify actual PostgreSQL transaction, recovery and enrollment storage
+        run: node --test --test-concurrency=1 experiments/persistence/*.test.mjs
         env:
           SMI_FIXTURE_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          SMI_EXTENSION_ROOT: ${{ github.workspace }}/upstream-extension

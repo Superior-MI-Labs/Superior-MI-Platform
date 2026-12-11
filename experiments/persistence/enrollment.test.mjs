@@ -1,0 +1,97 @@
+// Disposable PostgreSQL enrollment candidate exercised with the actual
+// independently owned signer and shared proof verifier. No hosted DB or
+// real user/consent, no HTTP endpoint, and no production DB adapter.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {execFile,execFileSync} from "node:child_process";
+import {promisify} from "node:util";
+import {readFile} from "node:fs/promises";
+import {createHash,randomUUID} from "node:crypto";
+import {join,isAbsolute} from "node:path";
+import {pathToFileURL} from "node:url";
+import {setTimeout as delay} from "node:timers/promises";
+import {createInstallationProofChallenge} from "../../packages/identity/src/installation-proof.mjs";
+const run=promisify(execFile), container=process.env.SMI_FIXTURE_POSTGRES_CONTAINER,root=process.env.SMI_EXTENSION_ROOT;
+assert.match(container??"",/^[a-f0-9]{12,64}$/);
+assert.ok(root&&isAbsolute(root));
+assert.equal(execFileSync("git",["rev-parse","HEAD"],{cwd:root,encoding:"utf8"}).trim(),"9fd8c1042697f6645cdc44f6ecfa2284c1fbfc74");
+const path=join(root,"website/sdk/installation-proof.js"),bytes=await readFile(path);
+assert.equal(createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex"),"6034448e2428a888c268dbcdbacb19868c784f3c");
+const {createInstallationKey}=await import(pathToFileURL(path).href);
+const docker=async args=>(await run("docker",args,{timeout:20000,maxBuffer:256*1024})).stdout.trim();
+const sql=(user,statement)=>docker(["exec",container,"psql","-X","-U",user,"-d","postgres","-v","ON_ERROR_STOP=1","-Atq","-c",statement]);
+const admin=statement=>sql("postgres",statement), service=statement=>sql("smi_enrollment_service",statement);
+// Fixture-only SQL literal escaping; production callers must use bound
+// parameters through a reviewed database adapter, never build SQL strings.
+const lit=value=>"'"+String(value).replaceAll("'","''")+"'";
+const resource="https://gateway.example.test/companion", env="fixture-staging";
+const register=(account,p,patch={})=>{
+ const v={environment:env,account,generation:p.generation,thumbprint:p.thumbprint,jwk:p.jwk,deadline:p.deadline,...patch};
+ return service("SELECT enrollment.register("+[v.environment,v.account,v.generation,v.thumbprint,JSON.stringify(v.jwk)].map(lit).join(",")+","+v.deadline+")");
+};
+const lookup=(account,id,environment=env)=>service("SELECT version || ':' || revoked FROM enrollment.lookup("+[environment,account,id].map(lit).join(",")+")");
+const revoke=(account,id,version=1,environment=env)=>service("SELECT enrollment.revoke("+[environment,account,id].map(lit).join(",")+","+version+")");
+async function proved(t){
+ const key=await createInstallationKey({resource});t.after(()=>key.close());
+ const proof=await createInstallationProofChallenge({resource,purpose:"enroll",publicJwk:key.publicJwk,authExpiresAt:Date.now()+60000});
+ const receipt=await proof.verify(await key.prove(proof.challenge,"enroll"));
+ assert.equal(receipt.keyThumbprint,key.keyThumbprint);
+ return {generation:randomUUID(),thumbprint:receipt.keyThumbprint,jwk:key.publicJwk,deadline:proof.challenge.expiresAt};
+}
+test("actual proof-derived enrollment storage with scoped transactional operations",async t=>{
+ await admin(await readFile(new URL("./enrollment-candidate.sql",import.meta.url),"utf8"));
+ assert.equal(await service("SELECT current_user || ':' || session_user"),"smi_enrollment_service:smi_enrollment_service");
+ let p,id,otherId,winner;
+ await t.test("competing owners cannot claim one proof-derived key or generation twice",async()=>{
+  p=await proved(t);
+  const values=await Promise.all(["fixture-A","fixture-B"].map(account=>register(account,p)));
+  assert.equal(values.filter(Boolean).length,1);
+  winner=values[0]?"fixture-A":"fixture-B";id=values.find(Boolean);
+  assert.match(id,/^[a-f0-9-]{36}$/);
+  assert.equal(await lookup(winner,id),"1:false");
+  assert.equal(await lookup(winner==="fixture-A"?"fixture-B":"fixture-A",id),"");
+  assert.equal(await lookup(winner,id,"fixture-other"),"");
+  assert.equal(await register(winner,p),"");
+  const another=await proved(t);
+  assert.equal(await register(winner,another,{generation:p.generation}),"");
+  otherId=await register(winner,another);
+  assert.ok(otherId);
+  assert.equal(await admin("SELECT count(*) FROM enrollment.events WHERE kind='registered'"),"2");
+ });
+ await t.test("wrong owner, stale revision and direct SQL access deny; revoked binding remains retired",async()=>{
+  assert.equal(await revoke(winner==="fixture-A"?"fixture-B":"fixture-A",id),"");
+  assert.equal(await revoke(winner,id,1,"fixture-other"),"");
+  assert.equal(await revoke(winner,id,0),"");
+  for(const statement of ["SELECT * FROM enrollment.installations","SELECT * FROM enrollment.events","UPDATE enrollment.installations SET version=1","DELETE FROM enrollment.installations","INSERT INTO enrollment.events VALUES (gen_random_uuid(),1,'registered')","SET ROLE smi_enrollment_owner","CREATE TABLE enrollment.forbidden(id text)"])
+   await assert.rejects(service(statement));
+  assert.equal(await lookup(winner,id),"1:false");
+  const values=await Promise.all([1,1,1].map(v=>revoke(winner,id,v)));
+  assert.deepEqual(values,["2","2","2"]);
+  assert.equal(await lookup(winner,id),"2:true");
+  assert.equal(await lookup(winner,otherId),"1:false");
+  assert.equal(await admin("SELECT count(*) FROM enrollment.events WHERE kind='revoked'"),"1");
+  for(const account of ["fixture-A","fixture-B"])assert.equal(await register(account,p,{deadline:Date.now()+30000}),"");
+ });
+ await t.test("expired proof deadline and failed event insertion cannot leave an enrollment",async()=>{
+  const expired=await proved(t);assert.equal(await register(winner,expired,{deadline:Date.now()-1}),"");
+  const fresh=await proved(t);
+  // Force a real transaction failure, then restore the fixture constraint.
+  await admin("ALTER TABLE enrollment.events ADD CONSTRAINT fixture_fail CHECK (kind<>'registered') NOT VALID");
+  try{await assert.rejects(register(winner,fresh));assert.equal(await admin("SELECT count(*) FROM enrollment.installations"),"2")}
+  finally{await admin("ALTER TABLE enrollment.events DROP CONSTRAINT fixture_fail")}
+  const recovered=await register(winner,fresh);assert.ok(recovered);
+  assert.equal(await admin("SELECT count(*) FROM enrollment.events WHERE kind='registered'"),"3");
+ });
+ await t.test("unavailable database produces no authorized result; restart preserves retirement and events",async()=>{
+  await docker(["stop",container]);
+  try{await assert.rejects(lookup(winner,id));await assert.rejects(revoke(winner,otherId))}
+  finally{await docker(["start",container])}
+  let ready=false;
+  for(let n=0;n<25;n++){try{if(await admin("SELECT 1")==="1"){ready=true;break}}catch{}await delay(400)}
+  assert.equal(ready,true);
+  assert.equal(await lookup(winner,id),"2:true");
+  assert.equal(await lookup(winner,otherId),"1:false");
+  assert.equal(await admin("SELECT count(*) FROM enrollment.events WHERE kind='revoked'"),"1");
+  assert.equal(await register(winner,p,{deadline:Date.now()+30000}),"");
+ });
+});
